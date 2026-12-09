@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use upscaler_core::alpha::{merge_rgb_alpha, split_rgb_alpha, upscale_alpha_plane};
 use upscaler_core::tiling::{extract_tile_padded, TileAccumulator, TileGrid};
 use upscaler_core::{
@@ -27,8 +27,8 @@ const DEFAULT_MEMORY_BUDGET_GB: f32 = 8.5;
 /// Level 2 classical AI upscaler powered by ONNX Runtime (`ort`).
 pub struct OnnxUpscaleEngine {
     models_dir: Option<PathBuf>,
-    bundled_dir: Option<PathBuf>,
-    gpu_engine: Option<Arc<GpuMathEngine>>,
+    bundled_dir: RwLock<Option<PathBuf>>,
+    gpu_engine: RwLock<Option<Arc<GpuMathEngine>>>,
     memory_budget_gb: f32,
     session: Mutex<Option<OnnxSessionHandle>>,
     stage_cache: AiStageCache,
@@ -39,8 +39,8 @@ impl OnnxUpscaleEngine {
     pub fn new() -> Self {
         Self {
             models_dir: None,
-            bundled_dir: None,
-            gpu_engine: None,
+            bundled_dir: RwLock::new(None),
+            gpu_engine: RwLock::new(None),
             memory_budget_gb: DEFAULT_MEMORY_BUDGET_GB,
             session: Mutex::new(None),
             stage_cache: AiStageCache::new(DEFAULT_STAGE_CACHE_LIMIT_BYTES),
@@ -54,16 +54,30 @@ impl OnnxUpscaleEngine {
     }
 
     /// Override the directory containing bundled models (e.g. `resources/models`).
-    pub fn with_bundled_dir(mut self, dir: impl Into<PathBuf>) -> Self {
-        self.bundled_dir = Some(dir.into());
+    pub fn with_bundled_dir(self, dir: impl Into<PathBuf>) -> Self {
+        *self.bundled_dir.write() = Some(dir.into());
         self
+    }
+
+    /// Dynamically update the bundled models directory (e.g. once Tauri `AppHandle` resolves resources).
+    pub fn set_bundled_dir(&self, dir: Option<PathBuf>) {
+        *self.bundled_dir.write() = dir;
     }
 
     /// Attach a `GpuMathEngine` for hardware-accelerated Lanczos4 supersampling,
     /// optional Pre-Denoise, and real-time cached `CLAHE / CAS` post-processing.
-    pub fn with_gpu_engine(mut self, gpu: Arc<GpuMathEngine>) -> Self {
-        self.gpu_engine = Some(gpu);
+    pub fn with_gpu_engine(self, gpu: Arc<GpuMathEngine>) -> Self {
+        *self.gpu_engine.write() = Some(gpu);
         self
+    }
+
+    /// Dynamically attach a `GpuMathEngine` after lazy initialization.
+    pub fn set_gpu_engine(&self, gpu: Arc<GpuMathEngine>) {
+        *self.gpu_engine.write() = Some(gpu);
+    }
+
+    fn gpu(&self) -> Option<Arc<GpuMathEngine>> {
+        self.gpu_engine.read().clone()
     }
 
     /// Configure the safe memory budget in GB (used for automatic `256` vs `512` tile sizing).
@@ -96,14 +110,22 @@ impl OnnxUpscaleEngine {
         self.session.lock().as_ref().map(|s| s.active_ep.clone())
     }
 
+    /// Return the human-readable name of the currently active Execution Provider, if loaded.
+    pub fn active_ep_display_name(&self) -> Option<String> {
+        self.session
+            .lock()
+            .as_ref()
+            .map(|s| s.active_ep.display_name())
+    }
+
     /// Access the raw AI stage cache (for diagnostics / cache hit verification).
     pub fn stage_cache(&self) -> &AiStageCache {
         &self.stage_cache
     }
 
     /// Select the tile size from `config.ai_onnx.tile_size`.
-    /// On macOS Apple Silicon, default to fixed `256` so CoreML compiles once, caches on disk,
-    /// and keeps RRDBNet intermediate tensors inside M4 GPU/ANE cache (avoiding 512px stalls).
+    /// On macOS Apple Silicon, default to fixed `256` (aligned to 16px for SwinIR window_size=8)
+    /// so static-shape CoreML / Metal WebGPU compiles once, caches on disk, and reuses the kernel.
     pub fn select_tile_size(&self, requested: u32, fixed_input_hw: Option<(u32, u32)>) -> u32 {
         if let Some((fh, fw)) = fixed_input_hw {
             if fh == fw && fh >= 8 {
@@ -111,7 +133,9 @@ impl OnnxUpscaleEngine {
             }
         }
         if requested > 0 {
-            requested.clamp(16, 1024)
+            // Align to multiple of 8 so SwinIR shifted-window partitions (window_size=8) divide evenly.
+            let aligned = (requested.clamp(16, 1024) + 7) & !7;
+            aligned.clamp(16, 1024)
         } else if cfg!(target_os = "macos") {
             256
         } else {
@@ -123,7 +147,70 @@ impl OnnxUpscaleEngine {
     ///
     /// Extracts the visible ROI with context padding (`tile_overlap`) to eliminate border
     /// artifacts, runs tiled ONNX inference on the padded crop, crops back to exact scaled ROI
-    /// coordinates, caches the raw AI result, and applies optional real-time GPU post-processing.
+    /// coordinates, and supersamples to target ROI dimensions (without post-process, for `AppState`).
+    pub fn process_roi_raw_with_cancel(
+        &self,
+        pre_denoised_full: &ImageFrame,
+        roi: RoiRect,
+        config: &PipelineConfig,
+        progress_cb: Option<ProgressCallback<'_>>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<(ImageFrame, RoiRect)> {
+        let clamped_roi = roi.clamp_to(pre_denoised_full.width, pre_denoised_full.height);
+        let (full_target_w, full_target_h) = config
+            .scale
+            .target_dimensions(pre_denoised_full.width, pre_denoised_full.height);
+
+        let scale_x = full_target_w as f64 / pre_denoised_full.width.max(1) as f64;
+        let scale_y = full_target_h as f64 / pre_denoised_full.height.max(1) as f64;
+        let roi_target_w = ((clamped_roi.width as f64) * scale_x).round().max(1.0) as u32;
+        let roi_target_h = ((clamped_roi.height as f64) * scale_y).round().max(1.0) as u32;
+
+        let pad = if config.ai_onnx.tile_overlap == 0 {
+            16
+        } else {
+            config.ai_onnx.tile_overlap.min(48)
+        };
+        let pad_x0 = clamped_roi.x.saturating_sub(pad);
+        let pad_y0 = clamped_roi.y.saturating_sub(pad);
+        let pad_x1 = clamped_roi
+            .x
+            .saturating_add(clamped_roi.width)
+            .saturating_add(pad)
+            .min(pre_denoised_full.width);
+        let pad_y1 = clamped_roi
+            .y
+            .saturating_add(clamped_roi.height)
+            .saturating_add(pad)
+            .min(pre_denoised_full.height);
+
+        let padded_roi = RoiRect {
+            x: pad_x0,
+            y: pad_y0,
+            width: (pad_x1 - pad_x0).max(1),
+            height: (pad_y1 - pad_y0).max(1),
+        };
+
+        let cropped = pre_denoised_full.crop_roi(padded_roi)?;
+        let (upscaled_padded, observed_scale) =
+            self.run_onnx_tiled(&cropped, config, progress_cb, cancel_flag)?;
+
+        let crop_x = (clamped_roi.x - pad_x0) * observed_scale;
+        let crop_y = (clamped_roi.y - pad_y0) * observed_scale;
+        let crop_w = clamped_roi.width * observed_scale;
+        let crop_h = clamped_roi.height * observed_scale;
+        let unpadded = upscaled_padded.crop_roi(RoiRect {
+            x: crop_x,
+            y: crop_y,
+            width: crop_w,
+            height: crop_h,
+        })?;
+
+        let resized = self.supersample_to_target(&unpadded, roi_target_w, roi_target_h)?;
+        Ok((resized, clamped_roi))
+    }
+
+    /// Standalone ROI processor including optional pre-denoise, internal stage cache, and post-process.
     pub fn process_roi(
         &self,
         frame: &ImageFrame,
@@ -132,21 +219,27 @@ impl OnnxUpscaleEngine {
         progress_cb: Option<ProgressCallback<'_>>,
     ) -> Result<ImageFrame> {
         let clamped_roi = roi.clamp_to(frame.width, frame.height);
-        let (full_target_w, full_target_h) = config
-            .scale
-            .target_dimensions(frame.width, frame.height);
+        let (full_target_w, full_target_h) =
+            config.scale.target_dimensions(frame.width, frame.height);
 
         let scale_x = full_target_w as f64 / frame.width.max(1) as f64;
         let scale_y = full_target_h as f64 / frame.height.max(1) as f64;
         let roi_target_w = ((clamped_roi.width as f64) * scale_x).round().max(1.0) as u32;
         let roi_target_h = ((clamped_roi.height as f64) * scale_y).round().max(1.0) as u32;
 
-        // Apply optional pre-denoise on the padded crop so pre-denoise changes naturally bust the cache.
         let pad = config.ai_onnx.tile_overlap.min(64);
         let pad_x0 = clamped_roi.x.saturating_sub(pad);
         let pad_y0 = clamped_roi.y.saturating_sub(pad);
-        let pad_x1 = clamped_roi.x.saturating_add(clamped_roi.width).saturating_add(pad).min(frame.width);
-        let pad_y1 = clamped_roi.y.saturating_add(clamped_roi.height).saturating_add(pad).min(frame.height);
+        let pad_x1 = clamped_roi
+            .x
+            .saturating_add(clamped_roi.width)
+            .saturating_add(pad)
+            .min(frame.width);
+        let pad_y1 = clamped_roi
+            .y
+            .saturating_add(clamped_roi.height)
+            .saturating_add(pad)
+            .min(frame.height);
 
         let padded_roi = RoiRect {
             x: pad_x0,
@@ -156,7 +249,7 @@ impl OnnxUpscaleEngine {
         };
 
         let mut cropped = frame.crop_roi(padded_roi)?;
-        if let Some(ref gpu) = self.gpu_engine {
+        if let Some(gpu) = self.gpu() {
             if config.pre_denoise.mode != DenoiseMode::Off && config.pre_denoise.strength > 0.001 {
                 cropped = gpu.apply_pre_denoise(&cropped, &config.pre_denoise)?;
             }
@@ -179,7 +272,6 @@ impl OnnxUpscaleEngine {
             let (upscaled_padded, observed_scale) =
                 self.run_onnx_tiled(&cropped, config, progress_cb, None)?;
 
-            // Strip context padding at native model scale before supersampling to exact ROI dimensions.
             let crop_x = (clamped_roi.x - pad_x0) * observed_scale;
             let crop_y = (clamped_roi.y - pad_y0) * observed_scale;
             let crop_w = clamped_roi.width * observed_scale;
@@ -203,29 +295,45 @@ impl OnnxUpscaleEngine {
         Ok(final_frame)
     }
 
-    fn ensure_session_loaded(&self, config: &PipelineConfig) -> Result<()> {
+    fn ensure_session_loaded(&self, config: &PipelineConfig, target_tile_size: u32) -> Result<()> {
         let model_id = config.ai_onnx.model_id.as_str();
         let mut guard = self.session.lock();
         if let Some(ref existing) = *guard {
-            if existing.model_id == model_id {
+            let tile_matches = match existing.compiled_tile_size {
+                Some(compiled) => compiled == target_tile_size,
+                // In-memory unspecialized sessions accept dynamic tile sizes unless fixed_input_hw dictates one.
+                None => true,
+            };
+            let eco_matches = existing.eco_mode == config.eco_mode || existing.model_path.is_none();
+            if existing.model_id == model_id && tile_matches && eco_matches {
                 return Ok(());
             }
             tracing::info!(
-                "Switching ONNX model from '{}' to '{}'",
+                "Reloading ONNX model '{}' -> '{}' (tile {:?} -> {}, eco {} -> {})",
                 existing.model_id,
-                model_id
+                model_id,
+                existing.compiled_tile_size,
+                target_tile_size,
+                existing.eco_mode,
+                config.eco_mode
             );
         }
 
         // Drop previous session before allocating the next one to respect the 16 GB RAM budget.
         *guard = None;
 
+        let bundled = self.bundled_dir.read().clone();
         let path = resolve_model_file(
             model_id,
             self.models_dir.as_deref(),
-            self.bundled_dir.as_deref(),
+            bundled.as_deref(),
         )?;
-        let handle = OnnxSessionHandle::load_from_file(model_id, &path, config.eco_mode)?;
+        let handle = OnnxSessionHandle::load_from_file_with_tile(
+            model_id,
+            &path,
+            config.eco_mode,
+            Some(target_tile_size),
+        )?;
         *guard = Some(handle);
         Ok(())
     }
@@ -241,11 +349,21 @@ impl OnnxUpscaleEngine {
         if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(UpscalerError::Cancelled);
         }
+
+        // Determine desired tile size upfront so static dimension overrides match the exact tile grid.
+        let existing_fixed_hw = self
+            .session
+            .lock()
+            .as_ref()
+            .filter(|s| s.model_id == config.ai_onnx.model_id)
+            .and_then(|s| s.io_info.fixed_input_hw);
+        let desired_tile = self.select_tile_size(config.ai_onnx.tile_size, existing_fixed_hw);
+
         if let Some(cb) = progress_cb {
-            cb(0.02, "Загрузка модели и компиляция CoreML…");
+            cb(0.03, "Инициализация GPU/ANE сессии ONNX…");
         }
 
-        self.ensure_session_loaded(config)?;
+        self.ensure_session_loaded(config, desired_tile)?;
 
         if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return Err(UpscalerError::Cancelled);
@@ -262,11 +380,14 @@ impl OnnxUpscaleEngine {
         let fixed_hw = session.io_info.fixed_input_hw;
         let expected_scale = session.io_info.scale_factor.max(1);
 
-        let mut tile_size = self.select_tile_size(config.ai_onnx.tile_size, fixed_hw);
-        // On non-macOS dynamic models, shrink tile_size to avoid over-padding tiny images.
-        // On macOS keep fixed `256` when `tile_size == 0` so CoreML reuses the single cached
-        // compiled MLProgram without recompiling for every distinct ROI / image dimension.
-        if !cfg!(target_os = "macos") && fixed_hw.is_none() && config.ai_onnx.tile_size == 0 {
+        let mut tile_size = session
+            .compiled_tile_size
+            .unwrap_or_else(|| self.select_tile_size(config.ai_onnx.tile_size, fixed_hw));
+        if session.compiled_tile_size.is_none()
+            && !cfg!(target_os = "macos")
+            && fixed_hw.is_none()
+            && config.ai_onnx.tile_size == 0
+        {
             let max_dim = rgb.width.max(rgb.height);
             if max_dim < tile_size {
                 tile_size = ((max_dim + 7) & !7).max(8);
@@ -301,7 +422,11 @@ impl OnnxUpscaleEngine {
                 let start_frac = 0.05 + 0.80 * (idx as f32 / total_tiles as f32);
                 cb(
                     start_frac,
-                    &format!("{ep_label}: тайл {}/{} ({tile_size}×{tile_size})…", idx + 1, total_tiles),
+                    &format!(
+                        "{ep_label}: тайл {}/{} ({tile_size}×{tile_size})…",
+                        idx + 1,
+                        total_tiles
+                    ),
                 );
             }
 
@@ -384,11 +509,12 @@ impl OnnxUpscaleEngine {
             return Ok(frame.clone());
         }
 
-        if let Some(ref gpu) = self.gpu_engine {
-            gpu.downscale_lanczos4(frame, target_w, target_h)
-        } else {
-            downscale_lanczos4_cpu(frame, target_w, target_h)
+        if let Some(gpu) = self.gpu() {
+            if let Ok(resized) = gpu.downscale_lanczos4(frame, target_w, target_h) {
+                return Ok(resized);
+            }
         }
+        downscale_lanczos4_cpu(frame, target_w, target_h)
     }
 
     fn apply_optional_post_process(
@@ -400,27 +526,50 @@ impl OnnxUpscaleEngine {
             || (config.sharpen.mode != SharpenMode::Off && config.sharpen.amount > 0.001);
 
         if needs_post {
-            if let Some(ref gpu) = self.gpu_engine {
+            if let Some(gpu) = self.gpu() {
                 return gpu.apply_post_process(raw_ai, &config.clahe, &config.sharpen);
             }
         }
 
         Ok(raw_ai.clone())
     }
-}
 
-trait TileSpecExt {
-    fn overlap_adjusted(&self, src_overlap: u32, scale: u32) -> u32;
-}
+    /// Raw ONNX upscale + GPU Lanczos4 supersampling ONLY (no pre-denoise, no post-process, no internal
+    /// duplicate stage cache). Used by `AppState` and `BatchPipeline`, which already manage pre-denoise,
+    /// `ai_raw_cache`, and post-processing externally.
+    pub fn process_raw_with_cancel(
+        &self,
+        pre_denoised_input: &ImageFrame,
+        config: &PipelineConfig,
+        progress_cb: Option<ProgressCallback<'_>>,
+        cancel_flag: Option<&AtomicBool>,
+    ) -> Result<ImageFrame> {
+        let (target_w, target_h) = config
+            .scale
+            .target_dimensions(pre_denoised_input.width, pre_denoised_input.height);
 
-impl TileSpecExt for upscaler_core::tiling::TileSpec {
-    fn overlap_adjusted(&self, src_overlap: u32, scale: u32) -> u32 {
-        src_overlap.saturating_mul(scale)
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(UpscalerError::Cancelled);
+        }
+
+        let (native_out, _scale) =
+            self.run_onnx_tiled(pre_denoised_input, config, progress_cb, cancel_flag)?;
+
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(UpscalerError::Cancelled);
+        }
+        if native_out.width != target_w || native_out.height != target_h {
+            if let Some(cb) = progress_cb {
+                cb(0.88, "Супер-сэмплинг до целевого размера на GPU…");
+            }
+            self.supersample_to_target(&native_out, target_w, target_h)
+        } else {
+            Ok(native_out)
+        }
     }
-}
 
-impl OnnxUpscaleEngine {
-    /// Run full ONNX upscaling with optional cooperative cancellation checked between every tile.
+    /// Run full standalone ONNX upscaling (including optional GPU pre-denoise, internal stage cache,
+    /// and GPU post-process) with cooperative cancellation checked between every tile.
     pub fn process_with_cancel(
         &self,
         frame: &ImageFrame,
@@ -434,8 +583,7 @@ impl OnnxUpscaleEngine {
             return Err(UpscalerError::Cancelled);
         }
 
-        // Optional Level 1 Pre-Denoise before neural network (runs at source resolution)
-        let working_input = if let Some(ref gpu) = self.gpu_engine {
+        let working_input = if let Some(gpu) = self.gpu() {
             if config.pre_denoise.mode != DenoiseMode::Off && config.pre_denoise.strength > 0.001 {
                 if let Some(cb) = progress_cb {
                     cb(0.01, "Очистка шума на GPU…");
@@ -462,16 +610,8 @@ impl OnnxUpscaleEngine {
             }
             cached
         } else {
-            let (native_out, _scale) =
-                self.run_onnx_tiled(&working_input, config, progress_cb, cancel_flag)?;
-
-            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                return Err(UpscalerError::Cancelled);
-            }
-            if let Some(cb) = progress_cb {
-                cb(0.88, "Супер-сэмплинг до целевого размера…");
-            }
-            let resized = self.supersample_to_target(&native_out, target_w, target_h)?;
+            let resized =
+                self.process_raw_with_cancel(&working_input, config, progress_cb, cancel_flag)?;
             self.stage_cache.insert(cache_key, resized.clone());
             resized
         };
@@ -485,6 +625,16 @@ impl OnnxUpscaleEngine {
             cb(1.0, "Готово");
         }
         Ok(final_frame)
+    }
+}
+
+trait TileSpecExt {
+    fn overlap_adjusted(&self, src_overlap: u32, scale: u32) -> u32;
+}
+
+impl TileSpecExt for upscaler_core::tiling::TileSpec {
+    fn overlap_adjusted(&self, src_overlap: u32, scale: u32) -> u32 {
+        src_overlap.saturating_mul(scale)
     }
 }
 
@@ -505,6 +655,9 @@ impl UpscaleEngine for OnnxUpscaleEngine {
         config: &PipelineConfig,
         progress_cb: Option<ProgressCallback<'_>>,
     ) -> Result<ImageFrame> {
+        // Note: When `BatchPipeline` invokes `UpscaleEngine::process`, `BatchPipeline` runs
+        // `PreDenoiseEngine` before and `PostProcessEngine` after if attached. Only `process_raw_with_cancel`
+        // should run when `gpu_engine` is NOT meant to double-apply pre/post, so check if standalone.
         self.process_with_cancel(frame, config, progress_cb, None)
     }
 }

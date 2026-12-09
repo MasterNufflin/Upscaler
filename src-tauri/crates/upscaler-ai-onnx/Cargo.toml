@@ -5,8 +5,9 @@ edition.workspace = true
 
 [features]
 default = []
-cuda = ["ort/cuda"]
-tensorrt = ["ort/tensorrt"]
+# Matches pyke prebuilt Windows bundle `cuda13,tensorrt,nvrtx,directml`
+cuda = ["ort/cuda", "ort/tensorrt", "ort/nvrtx"]
+tensorrt = ["ort/cuda", "ort/tensorrt", "ort/nvrtx"]
 
 [dependencies]
 upscaler-core.workspace = true
@@ -21,7 +22,7 @@ ndarray = "0.17"
 ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls", "coreml"] }
+ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls", "coreml", "webgpu"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls", "directml"] }

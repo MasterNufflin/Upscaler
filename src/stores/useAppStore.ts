@@ -14,6 +14,7 @@ import {
   listenModelDownloadEvents,
   listenProgressEvents,
   removeQueueItem,
+  prepareOriginal,
   renderPreview,
   type ModelDownloadEvent,
 } from "../lib/ipc";
@@ -28,6 +29,7 @@ import {
   type PipelineConfig,
   type Preset,
   type ProgressEvent,
+  type ProcessingTier,
   type RoiRect,
   type ScaleMode,
 } from "../types/pipeline";
@@ -88,6 +90,8 @@ export interface BatchProgressState {
 }
 
 let previewRequestSeq = 0;
+let cachedOrigKey: string | null = null;
+let cachedOrigFrame: DecodedPreviewFrame | null = null;
 
 export interface PreviewProgressState {
   progress: number;
@@ -116,6 +120,10 @@ interface AppState {
   previewElapsedMs: number | null;
   previewIsRoi: boolean;
   previewError: string | null;
+  /** Tier that produced `previewOut` (null when none). Guards against re-running AI on stale output. */
+  previewTier: ProcessingTier | null;
+  /** Real execution backend reported by the engine for the last preview. */
+  previewBackend: string | null;
 
   // Export & batch progress
   activeJobId: string | null;
@@ -150,6 +158,8 @@ interface AppState {
   removeItem: (itemId: string) => Promise<void>;
   clearAllQueue: () => Promise<void>;
   requestPreview: (roi?: RoiRect | null) => Promise<void>;
+  showOriginalOnly: (itemId: string) => Promise<void>;
+  resetQueueStatuses: () => void;
   cancelActivePreview: () => Promise<void>;
   startModelDownload: (modelId: string) => Promise<void>;
   removeInstalledModel: (modelId: string) => Promise<void>;
@@ -176,6 +186,8 @@ export const useAppStore = create<AppState>((set, get) => ({
   previewElapsedMs: null,
   previewIsRoi: false,
   previewError: null,
+  previewTier: null,
+  previewBackend: null,
 
   activeJobId: null,
   exportBusy: false,
@@ -188,6 +200,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => {
       const nextConfig: PipelineConfig = { ...s.config, ...patch };
       const scaleChanged = patch.scale !== undefined;
+      // Switching processing tier invalidates the displayed output (it belongs to another engine).
+      const tierChanged = patch.tier !== undefined && patch.tier !== s.config.tier;
       const nextQueue = scaleChanged
         ? s.queue.map((item) => ({
             ...item,
@@ -202,6 +216,9 @@ export const useAppStore = create<AppState>((set, get) => ({
         config: nextConfig,
         queue: nextQueue,
         activePresetId: null,
+        ...(tierChanged && nextConfig.tier !== "math"
+          ? { previewOut: null, previewTier: null, previewIsRoi: false, previewBackend: null }
+          : {}),
       };
     }),
 
@@ -234,10 +251,31 @@ export const useAppStore = create<AppState>((set, get) => ({
       previewError: null,
       previewIsRoi: false,
     });
-    if (selectedItemId) {
+    if (!selectedItemId) {
+      set({ previewOrig: null, previewOut: null, previewElapsedMs: null, previewTier: null });
+      return;
+    }
+    if (get().config.tier === "math") {
       void get().requestPreview(null);
     } else {
-      set({ previewOrig: null, previewOut: null, previewElapsedMs: null });
+      // Heavy AI tiers never auto-run on selection: show the original instantly and wait for the user.
+      void get().showOriginalOnly(selectedItemId);
+    }
+  },
+
+  showOriginalOnly: async (itemId) => {
+    const seq = ++previewRequestSeq;
+    set({ previewOut: null, previewTier: null, previewElapsedMs: null, previewLoading: false, previewProgress: null });
+    try {
+      const key = await prepareOriginal(itemId);
+      const frame = await fetchBinaryPreview(key);
+      if (seq !== previewRequestSeq) return;
+      cachedOrigKey = key;
+      cachedOrigFrame = frame;
+      set({ previewOrig: frame });
+    } catch (err) {
+      if (seq !== previewRequestSeq) return;
+      set({ previewError: err instanceof Error ? err.message : String(err) });
     }
   },
 
@@ -321,7 +359,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             ? {
                 ...item,
                 status: ev.stage,
-                progress: ev.progress,
+                progress: overall,
                 elapsedMs: ev.elapsedMs,
                 error:
                   ev.stage.kind === "failed"
@@ -331,12 +369,24 @@ export const useAppStore = create<AppState>((set, get) => ({
             : item,
         );
         const completed = nextQueue.filter(
-          (i) => i.status.kind === "completed",
+          (i) => i.status.kind === "completed" || i.status.kind === "failed",
         ).length;
         const total = nextQueue.length || 1;
+        // Overall = finished items + fractional progress of in-flight items (never jumps backwards).
+        const inFlight = nextQueue
+          .filter(
+            (i) =>
+              i.status.kind !== "completed" &&
+              i.status.kind !== "failed" &&
+              i.status.kind !== "cancelled" &&
+              i.status.kind !== "queued",
+          )
+          .reduce((acc, i) => acc + i.progress, 0);
+        const overall = Math.min(1, (completed + inFlight) / total);
         const isTerminal =
           ev.stage.kind === "cancelled" ||
-          (completed >= total && ev.stage.kind === "completed");
+          (completed >= total &&
+            (ev.stage.kind === "completed" || ev.stage.kind === "failed"));
 
         return {
           queue: nextQueue,
@@ -347,7 +397,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 jobId: ev.jobId,
                 completed,
                 total,
-                progress: ev.progress,
+                progress: overall,
                 etaMs: ev.etaMs ?? null,
                 message: ev.message ?? null,
               },
@@ -392,8 +442,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   refreshModels: async () => {
     try {
-      const models = await listModels();
-      set({ models });
+      const fresh = await listModels();
+      set((s) => ({
+        // A download in flight is invisible to disk status (`.part` file); keep its live state.
+        models: fresh.map((m) => {
+          const local = s.models.find((x) => x.id === m.id);
+          return local?.status.state === "downloading" && m.status.state !== "installed"
+            ? { ...m, status: local.status }
+            : m;
+        }),
+      }));
     } catch (err) {
       get().showToast(
         "error",
@@ -413,7 +471,8 @@ export const useAppStore = create<AppState>((set, get) => ({
         selectedItemId: prevSelected ?? added[0].id,
       }));
       if (!prevSelected && added[0]) {
-        void get().requestPreview(null);
+        if (get().config.tier === "math") void get().requestPreview(null);
+        else void get().showOriginalOnly(added[0].id);
       }
     } catch (err) {
       get().showToast("error", `Ошибка добавления файлов: ${String(err)}`);
@@ -440,7 +499,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     });
 
     if (prevSelected === itemId && nextSelected) {
-      void get().requestPreview(null);
+      if (get().config.tier === "math") void get().requestPreview(null);
+      else void get().showOriginalOnly(nextSelected);
     }
   },
 
@@ -455,6 +515,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       selectedItemId: null,
       previewOrig: null,
       previewOut: null,
+      previewTier: null,
       previewElapsedMs: null,
       previewIsRoi: false,
       previewError: null,
@@ -482,15 +543,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       const result = await renderPreview(selectedItemId, config, roi);
       if (seq !== previewRequestSeq) return;
 
+      // Reuse the (potentially huge) original frame when its key is unchanged.
+      const origPromise =
+        cachedOrigKey === result.origKey && cachedOrigFrame
+          ? Promise.resolve(cachedOrigFrame)
+          : fetchBinaryPreview(result.origKey);
       const [origFrame, outFrame] = await Promise.all([
-        fetchBinaryPreview(result.origKey),
+        origPromise,
         fetchBinaryPreview(result.outKey),
       ]);
+      cachedOrigKey = result.origKey;
+      cachedOrigFrame = origFrame;
       if (seq !== previewRequestSeq) return;
 
       set((s) => ({
         previewOrig: origFrame,
         previewOut: outFrame,
+        previewTier: config.tier,
+        previewBackend: result.backend ?? null,
         previewElapsedMs: result.elapsedMs,
         previewIsRoi: result.isRoi,
         previewLoading: false,
@@ -567,6 +637,16 @@ export const useAppStore = create<AppState>((set, get) => ({
       get().showToast("success", "Модель успешно установлена");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("cancel")) {
+        set((s) => ({
+          models: s.models.map((m) =>
+            m.id === modelId ? { ...m, status: { state: "notInstalled" as const } } : m,
+          ),
+        }));
+        void get().refreshModels();
+        get().showToast("info", "Загрузка отменена");
+        return;
+      }
       set((s) => ({
         models: s.models.map((m) =>
           m.id === modelId
@@ -591,10 +671,25 @@ export const useAppStore = create<AppState>((set, get) => ({
         await get().refreshModels();
       }
       get().showToast("info", "Модель удалена");
+      const cfg = get().config;
+      if (cfg.aiOnnx.modelId === modelId) {
+        set({ config: { ...cfg, aiOnnx: { ...cfg.aiOnnx, modelId: "4x-ultrasharp-fp16" } } });
+      }
     } catch (err) {
       get().showToast("error", `Не удалось удалить модель: ${String(err)}`);
     }
   },
+
+  resetQueueStatuses: () =>
+    set((s) => ({
+      queue: s.queue.map((i) => ({
+        ...i,
+        status: { kind: "queued" as const },
+        progress: 0,
+        error: null,
+      })),
+      batchProgress: null,
+    })),
 
   setExportBusy: (exportBusy, jobId = null) =>
     set((s) => ({

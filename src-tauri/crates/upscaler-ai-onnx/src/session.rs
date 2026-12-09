@@ -1,7 +1,7 @@
 //! Cross-platform ONNX Runtime (`ort`) session manager with hardware Execution Providers:
-//! - macOS: CoreML Execution Provider (Apple Neural Engine / Metal GPU) with CPU fallback
-//! - Windows: DirectML Execution Provider (+ optional CUDA / TensorRT) with CPU fallback
-//! - Auto-detects FP16 vs FP32 input/output tensor precision and spatial scale factor.
+//! - macOS: Static-Shape CoreML EP (Apple Neural Engine + Metal GPU) & WebGPU (Dawn Metal GPU) with CPU fallback
+//! - Windows: DirectML EP (+ optional CUDA / TensorRT) with CPU fallback
+//! - Auto-detects FP16 vs FP32 input/output tensor precision, symbolic input dimensions, and spatial scale factor.
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use half::f16;
 use ort::environment::Environment;
 use ort::ep::ExecutionProviderDispatch;
-use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel, SessionBuilder};
 use ort::session::Session;
 use ort::value::{Tensor, TensorElementType, ValueType};
 use upscaler_core::{ImageFrame, Result, UpscalerError};
@@ -38,6 +38,7 @@ pub fn get_or_init_ort_env() -> Result<&'static Environment> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionProviderKind {
     CoreMl { compute_units: String },
+    WebGpu,
     DirectMl,
     Cuda,
     TensorRt,
@@ -48,6 +49,13 @@ impl ExecutionProviderKind {
     pub fn display_name(&self) -> String {
         match self {
             Self::CoreMl { compute_units } => format!("CoreML ({compute_units})"),
+            Self::WebGpu => {
+                if cfg!(target_os = "macos") {
+                    "Metal GPU (WebGPU)".into()
+                } else {
+                    "WebGPU".into()
+                }
+            }
             Self::DirectMl => "DirectML".into(),
             Self::Cuda => "CUDA".into(),
             Self::TensorRt => "TensorRT".into(),
@@ -67,20 +75,44 @@ pub struct ModelIoInfo {
     pub fixed_input_hw: Option<(u32, u32)>,
 }
 
+/// Symbolic dimension names extracted from an ONNX graph's 4D `[N, C, H, W]` primary input.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SymbolicInputDims {
+    pub batch_param: Option<String>,
+    pub height_param: Option<String>,
+    pub width_param: Option<String>,
+}
+
 /// Managed ONNX Runtime inference session plus metadata and estimated RAM footprint.
 pub struct OnnxSessionHandle {
     session: Session,
     pub model_id: String,
     pub model_path: Option<PathBuf>,
+    in_memory_bytes: Option<Vec<u8>>,
     pub io_info: ModelIoInfo,
     pub active_ep: ExecutionProviderKind,
     pub estimated_ram_bytes: u64,
-    eco_mode: bool,
+    pub compiled_tile_size: Option<u32>,
+    pub eco_mode: bool,
+    symbolic_dims: SymbolicInputDims,
+    failed_eps: Vec<ExecutionProviderKind>,
 }
 
 impl OnnxSessionHandle {
-    /// Load an ONNX model from disk with platform-optimal Execution Providers and CPU fallback.
+    /// Load an ONNX model from disk (dynamic or default tile specialization).
     pub fn load_from_file(model_id: &str, path: &Path, eco_mode: bool) -> Result<Self> {
+        Self::load_from_file_with_tile(model_id, path, eco_mode, None)
+    }
+
+    /// Load an ONNX model from disk specialized for `static_tile_size` (`[1, 3, T, T]`) when provided.
+    /// Binding symbolic dimensions statically unlocks Apple Neural Engine (ANE) + static Metal fusion
+    /// in CoreML and constant-folds dynamic `Shape/Mod/Pad` subgraphs in models like SwinIR.
+    pub fn load_from_file_with_tile(
+        model_id: &str,
+        path: &Path,
+        eco_mode: bool,
+        static_tile_size: Option<u32>,
+    ) -> Result<Self> {
         if !path.is_file() {
             return Err(UpscalerError::ModelNotFound(format!(
                 "ONNX model file not found at '{}'. Download it via Model Manager.",
@@ -88,21 +120,44 @@ impl OnnxSessionHandle {
             )));
         }
 
-        let file_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let raw_bytes = std::fs::read(path).ok();
+        let file_bytes = raw_bytes
+            .as_ref()
+            .map(|b| b.len() as u64)
+            .or_else(|| std::fs::metadata(path).map(|m| m.len()).ok())
+            .unwrap_or(0);
+        let symbolic_dims = raw_bytes
+            .as_deref()
+            .and_then(extract_onnx_symbolic_input_dims)
+            .unwrap_or_default();
+
+        let orig_scale_hint = raw_bytes
+            .as_deref()
+            .and_then(infer_scale_from_onnx_bytes)
+            .unwrap_or_else(|| infer_scale_from_model_id(model_id));
+
         let (session, active_ep) = build_session_with_fallback(
             model_id,
             eco_mode,
+            static_tile_size,
+            &symbolic_dims,
+            &[],
             |mut builder| builder.commit_from_file(path),
         )?;
 
-        let io_info = inspect_model_io(&session, model_id)?;
+        let mut io_info = inspect_model_io(&session, model_id)?;
+        if static_tile_size.is_some() && io_info.scale_factor == 1 && orig_scale_hint > 1 {
+            io_info.scale_factor = orig_scale_hint;
+        }
         let estimated_ram_bytes = estimate_session_ram_bytes(file_bytes, io_info.input_dtype);
 
         tracing::info!(
-            "Loaded ONNX model '{}' from '{}' on {} (in={:?}, out={:?}, scale={}x, est={:.1} MB)",
+            "Loaded ONNX model '{}' from '{}' on {} (tile={:?}, dims={:?}, in={:?}, out={:?}, scale={}x, est={:.1} MB)",
             model_id,
             path.display(),
             active_ep.display_name(),
+            static_tile_size,
+            symbolic_dims,
             io_info.input_dtype,
             io_info.output_dtype,
             io_info.scale_factor,
@@ -113,24 +168,42 @@ impl OnnxSessionHandle {
             session,
             model_id: model_id.to_string(),
             model_path: Some(path.to_path_buf()),
+            in_memory_bytes: None,
             io_info,
             active_ep,
             estimated_ram_bytes,
+            compiled_tile_size: static_tile_size,
             eco_mode,
+            symbolic_dims,
+            failed_eps: Vec::new(),
         })
     }
 
     /// Load an ONNX model directly from in-memory protobuf bytes with platform-optimal EPs and CPU fallback.
     pub fn load_from_memory(model_id: &str, model_bytes: &[u8], eco_mode: bool) -> Result<Self> {
+        Self::load_from_memory_with_tile(model_id, model_bytes, eco_mode, None)
+    }
+
+    /// Load an in-memory ONNX model optionally specialized for `static_tile_size`.
+    pub fn load_from_memory_with_tile(
+        model_id: &str,
+        model_bytes: &[u8],
+        eco_mode: bool,
+        static_tile_size: Option<u32>,
+    ) -> Result<Self> {
         if model_bytes.is_empty() {
             return Err(UpscalerError::InvalidConfig(
                 "ONNX model buffer is empty".into(),
             ));
         }
 
+        let symbolic_dims = extract_onnx_symbolic_input_dims(model_bytes).unwrap_or_default();
         let (session, active_ep) = build_session_with_fallback(
             model_id,
             eco_mode,
+            static_tile_size,
+            &symbolic_dims,
+            &[],
             |mut builder| builder.commit_from_memory(model_bytes),
         )?;
 
@@ -139,10 +212,11 @@ impl OnnxSessionHandle {
             estimate_session_ram_bytes(model_bytes.len() as u64, io_info.input_dtype);
 
         tracing::info!(
-            "Loaded in-memory ONNX model '{}' ({} bytes) on {} (in={:?}, out={:?}, scale={}x)",
+            "Loaded in-memory ONNX model '{}' ({} bytes) on {} (tile={:?}, in={:?}, out={:?}, scale={}x)",
             model_id,
             model_bytes.len(),
             active_ep.display_name(),
+            static_tile_size,
             io_info.input_dtype,
             io_info.output_dtype,
             io_info.scale_factor,
@@ -152,41 +226,69 @@ impl OnnxSessionHandle {
             session,
             model_id: model_id.to_string(),
             model_path: None,
+            in_memory_bytes: Some(model_bytes.to_vec()),
             io_info,
             active_ep,
             estimated_ram_bytes,
+            compiled_tile_size: static_tile_size,
             eco_mode,
+            symbolic_dims,
+            failed_eps: Vec::new(),
         })
     }
 
     /// Run inference on a single opaque RGB tile (`RGBA8` with alpha ignored/255).
     /// Returns the upscaled RGB tile and the observed spatial scale factor.
     ///
-    /// If a hardware EP (e.g. CoreML / DirectML) succeeds at session load time but fails at
-    /// runtime (for instance CoreML rejecting a dynamic 0-element intermediate tensor), this
-    /// automatically reloads the session on CPU and retries transparently.
+    /// If a hardware EP fails at runtime (e.g. CoreML rejecting a dynamic op), this steps
+    /// cleanly to the next available hardware EP (e.g. `Metal GPU (WebGPU)`) before falling back to CPU.
     pub fn infer_tile(&mut self, tile_rgb: &ImageFrame) -> Result<(ImageFrame, u32)> {
-        match self.infer_tile_once(tile_rgb) {
-            Ok(res) => Ok(res),
-            Err(err) if self.active_ep != ExecutionProviderKind::Cpu => {
-                if let Some(ref path) = self.model_path.clone() {
+        loop {
+            match self.infer_tile_once(tile_rgb) {
+                Ok(res) => return Ok(res),
+                Err(err) if self.active_ep != ExecutionProviderKind::Cpu => {
+                    let failed = self.active_ep.clone();
                     tracing::warn!(
-                        "ONNX hardware EP {} failed at runtime for '{}': {}. Reloading on CPU fallback...",
-                        self.active_ep.display_name(),
+                        "ONNX hardware EP {} failed at runtime for '{}': {}. Trying next fallback provider...",
+                        failed.display_name(),
                         self.model_id,
                         err
                     );
-                    let cpu_session = build_cpu_only_session(&self.model_id, self.eco_mode, |mut b| {
-                        b.commit_from_file(path)
-                    })?;
-                    self.session = cpu_session;
-                    self.active_ep = ExecutionProviderKind::Cpu;
-                    self.infer_tile_once(tile_rgb)
-                } else {
-                    Err(err)
+                    self.failed_eps.push(failed);
+
+                    let reload_res = if let Some(ref path) = self.model_path.clone() {
+                        build_session_with_fallback(
+                            &self.model_id,
+                            self.eco_mode,
+                            self.compiled_tile_size,
+                            &self.symbolic_dims,
+                            &self.failed_eps,
+                            |mut b| b.commit_from_file(path),
+                        )
+                    } else if let Some(ref bytes) = self.in_memory_bytes.clone() {
+                        build_session_with_fallback(
+                            &self.model_id,
+                            self.eco_mode,
+                            self.compiled_tile_size,
+                            &self.symbolic_dims,
+                            &self.failed_eps,
+                            |mut b| b.commit_from_memory(bytes),
+                        )
+                    } else {
+                        return Err(err);
+                    };
+
+                    let (next_session, next_ep) = reload_res?;
+                    tracing::info!(
+                        "Reloaded '{}' on fallback EP {}",
+                        self.model_id,
+                        next_ep.display_name()
+                    );
+                    self.session = next_session;
+                    self.active_ep = next_ep;
                 }
+                Err(err) => return Err(err),
             }
-            Err(err) => Err(err),
         }
     }
 
@@ -265,64 +367,84 @@ fn parse_nchw_hw(shape: &[i64]) -> Result<(u32, u32)> {
     Ok((w as u32, h as u32))
 }
 
-fn build_cpu_only_session<F>(
-    model_id: &str,
-    eco_mode: bool,
-    mut commit_fn: F,
-) -> Result<Session>
-where
-    F: FnMut(ort::session::builder::SessionBuilder) -> ort::Result<Session>,
-{
-    let env = get_or_init_ort_env()?;
-    let mut builder = Session::builder(env).map_err(|e| {
-        UpscalerError::Inference(format!("Failed to create CPU ONNX SessionBuilder: {e}"))
-    })?;
-    builder = builder
-        .with_auto_device(AutoDevicePolicy::PreferCPU)
-        .unwrap_or_else(|e| e.recover())
-        .with_optimization_level(GraphOptimizationLevel::Level3)
-        .unwrap_or_else(|e| e.recover())
-        .with_intra_threads(recommended_cpu_threads(eco_mode))
-        .unwrap_or_else(|e| e.recover())
-        .with_inter_threads(1)
-        .unwrap_or_else(|e| e.recover())
-        .with_execution_providers([ort::ep::CPU::default().build()])
-        .unwrap_or_else(|e| e.recover());
-    commit_fn(builder).map_err(|e| {
-        UpscalerError::Inference(format!(
-            "Failed to load ONNX CPU fallback session for '{model_id}': {e}"
-        ))
-    })
+fn apply_static_dimension_overrides(
+    mut builder: SessionBuilder,
+    tile_size: u32,
+    symbolic_dims: &SymbolicInputDims,
+) -> SessionBuilder {
+    let t = tile_size as i64;
+
+    if let Some(ref b_name) = symbolic_dims.batch_param {
+        builder = builder
+            .with_dimension_override(b_name, 1)
+            .unwrap_or_else(|e| e.recover());
+    }
+    if let Some(ref h_name) = symbolic_dims.height_param {
+        builder = builder
+            .with_dimension_override(h_name, t)
+            .unwrap_or_else(|e| e.recover());
+    }
+    if let Some(ref w_name) = symbolic_dims.width_param {
+        builder = builder
+            .with_dimension_override(w_name, t)
+            .unwrap_or_else(|e| e.recover());
+    }
+
+    // Also cover standard symbolic aliases when protobuf header wasn't available.
+    if symbolic_dims.batch_param.is_none() {
+        for alias in ["batch_size", "batch", "N", "n"] {
+            builder = builder
+                .with_dimension_override(alias, 1)
+                .unwrap_or_else(|e| e.recover());
+        }
+    }
+    if symbolic_dims.height_param.is_none() && symbolic_dims.width_param.is_none() {
+        for alias in ["height", "width", "h", "w", "in_h", "in_w"] {
+            builder = builder
+                .with_dimension_override(alias, t)
+                .unwrap_or_else(|e| e.recover());
+        }
+    }
+
+    builder
 }
 
 fn build_session_with_fallback<F>(
     model_id: &str,
     eco_mode: bool,
+    static_tile_size: Option<u32>,
+    symbolic_dims: &SymbolicInputDims,
+    skip_eps: &[ExecutionProviderKind],
     mut commit_fn: F,
 ) -> Result<(Session, ExecutionProviderKind)>
 where
-    F: FnMut(ort::session::builder::SessionBuilder) -> ort::Result<Session>,
+    F: FnMut(SessionBuilder) -> ort::Result<Session>,
 {
     let env = get_or_init_ort_env()?;
-    let candidates = platform_ep_candidates(model_id, eco_mode);
+    let candidates = platform_ep_candidates_with_tile(model_id, eco_mode, static_tile_size);
 
     for (kind, eps) in candidates {
-        let mut builder = match Session::builder(env) {
-            Ok(b) => b,
-            Err(e) => {
-                return Err(UpscalerError::Inference(format!(
-                    "Failed to create ONNX SessionBuilder: {e}"
-                )));
-            }
-        };
+        if skip_eps.contains(&kind) {
+            continue;
+        }
 
+        let mut builder = Session::builder(env).map_err(|e| {
+            UpscalerError::Inference(format!("Failed to create ONNX SessionBuilder: {e}"))
+        })?;
+
+        // Prevent ORT from auto-injecting default CoreML when we configure explicit EPs or CPU fallback.
         builder = builder
             .with_auto_device(AutoDevicePolicy::PreferCPU)
             .unwrap_or_else(|e| e.recover())
             .with_optimization_level(GraphOptimizationLevel::Level3)
+            .unwrap_or_else(|e| e.recover())
+            .with_memory_pattern(static_tile_size.is_some())
             .unwrap_or_else(|e| e.recover());
 
-        // Limit CPU threads in Eco Mode on MacBook Air passive cooling (PLAN.md Section 2.2)
+        if let Some(tile_hw) = static_tile_size {
+            builder = apply_static_dimension_overrides(builder, tile_hw, symbolic_dims);
+        }
+
         let threads = recommended_cpu_threads(eco_mode);
         builder = builder
             .with_intra_threads(threads)
@@ -380,58 +502,116 @@ fn recommended_cpu_threads(eco_mode: bool) -> usize {
     }
 }
 
-/// Build the ordered list of platform Execution Provider candidates (hardware first, CPU last).
+/// Backwards-compatible Execution Provider candidate list (uses default platform static tile assumption).
 pub fn platform_ep_candidates(
     model_id: &str,
     eco_mode: bool,
+) -> Vec<(ExecutionProviderKind, Vec<ExecutionProviderDispatch>)> {
+    platform_ep_candidates_with_tile(model_id, eco_mode, Some(256))
+}
+
+/// Build the ordered list of platform Execution Provider candidates (hardware first, CPU last).
+pub fn platform_ep_candidates_with_tile(
+    model_id: &str,
+    eco_mode: bool,
+    static_tile_size: Option<u32>,
 ) -> Vec<(ExecutionProviderKind, Vec<ExecutionProviderDispatch>)> {
     let mut candidates: Vec<(ExecutionProviderKind, Vec<ExecutionProviderDispatch>)> = Vec::new();
 
     #[cfg(target_os = "macos")]
     {
         use ort::ep::coreml::{ComputeUnits, ModelFormat, SpecializationStrategy};
+        use ort::ep::webgpu::{BufferCacheMode, PreferredLayout};
 
-        // SwinIR ONNX graphs contain dynamic Shifted-Window Pad/Slice ops that produce 0-element
-        // intermediate tensors rejected by Apple CoreML EP (`coreml_execution_provider.cc:226`).
-        // Skip CoreML for SwinIR directly (saving ~5s of failed CoreML compile overhead); all
-        // ESRGAN-family models (4x-UltraSharp, NMKD-Siax, Real-ESRGAN, BSRGAN) run on CoreML ANE+GPU.
         let is_swinir = model_id.to_ascii_lowercase().contains("swinir");
-        if !is_swinir {
-            let (compute_units, label) = if eco_mode {
-                (ComputeUnits::CPUAndNeuralEngine, "ANE/Eco".to_string())
-            } else {
-                (ComputeUnits::All, "ANE+GPU".to_string())
-            };
 
+        let webgpu_ep = || {
+            ort::ep::WebGPU::default()
+                .with_preferred_layout(PreferredLayout::NCHW)
+                .with_storage_buffer_cache_mode(BufferCacheMode::Bucket)
+                .with_uniform_buffer_cache_mode(BufferCacheMode::Simple)
+                .build()
+        };
+
+        let build_coreml = |units: ComputeUnits, label: &str| {
             let mut coreml_builder = ort::ep::CoreML::default()
-                .with_compute_units(compute_units)
+                .with_compute_units(units)
                 .with_model_format(ModelFormat::MLProgram)
-                .with_specialization_strategy(SpecializationStrategy::FastPrediction)
-                .with_low_precision_accumulation_on_gpu(true);
+                .with_specialization_strategy(SpecializationStrategy::Default)
+                .with_low_precision_accumulation_on_gpu(true)
+                .with_static_input_shapes(static_tile_size.is_some());
 
-            if let Some(cache_dir) = coreml_model_cache_dir() {
+            let cache_tag = format!(
+                "t{}_{}",
+                static_tile_size.unwrap_or(0),
+                label.to_ascii_lowercase().replace(['/', '+', ' '], "_")
+            );
+            if let Some(cache_dir) = coreml_model_cache_dir(&cache_tag) {
                 coreml_builder = coreml_builder.with_model_cache_dir(cache_dir);
             }
 
-            let coreml_ep = coreml_builder.build();
-
-            candidates.push((
+            (
                 ExecutionProviderKind::CoreMl {
-                    compute_units: label,
+                    compute_units: label.to_string(),
                 },
-                vec![coreml_ep, ort::ep::CPU::default().build()],
+                vec![coreml_builder.build(), ort::ep::CPU::default().build()],
+            )
+        };
+
+        // Allow forcing a specific macOS EP via `UPSCALER_MACOS_EP=webgpu|coreml` for benchmarking/override.
+        let forced_ep = std::env::var("UPSCALER_MACOS_EP")
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+
+        if forced_ep == "webgpu" {
+            candidates.push((
+                ExecutionProviderKind::WebGpu,
+                vec![webgpu_ep(), ort::ep::CPU::default().build()],
+            ));
+        } else if forced_ep == "coreml" {
+            let (units, label) = if eco_mode {
+                (ComputeUnits::CPUAndNeuralEngine, "ANE/Eco")
+            } else if is_swinir {
+                (ComputeUnits::CPUAndGPU, "GPU")
+            } else {
+                (ComputeUnits::All, "ANE+GPU")
+            };
+            candidates.push(build_coreml(units, label));
+        } else if is_swinir {
+            // Transformer models (SwinIR): use Dawn Metal WebGPU directly on macOS.
+            // CoreML shatters SwinIR's shifted-window ops into 100+ tiny subgraphs (>60s compile),
+            // whereas Dawn Metal WebGPU compiles WGSL/MSL shaders in <1s and runs natively on M-series GPU.
+            candidates.push((
+                ExecutionProviderKind::WebGpu,
+                vec![webgpu_ep(), ort::ep::CPU::default().build()],
+            ));
+        } else if eco_mode {
+            // Eco mode on MacBook Air: prioritize static-shape CoreML ANE (~2W power), then Metal WebGPU.
+            candidates.push(build_coreml(ComputeUnits::CPUAndNeuralEngine, "ANE/Eco"));
+            candidates.push((
+                ExecutionProviderKind::WebGpu,
+                vec![webgpu_ep(), ort::ep::CPU::default().build()],
+            ));
+        } else {
+            // Standard macOS performance mode: WebGPU (Dawn Metal GPU) vs Static CoreML (ANE+GPU).
+            // Try Static CoreML (ANE+GPU) when static tile shapes are bound, with WebGPU Metal right behind,
+            // OR WebGPU Metal first if dynamic. (We will tune the default winner from live M4 benchmarks!)
+            if static_tile_size.is_some() {
+                candidates.push(build_coreml(ComputeUnits::All, "ANE+GPU"));
+            }
+            candidates.push((
+                ExecutionProviderKind::WebGpu,
+                vec![webgpu_ep(), ort::ep::CPU::default().build()],
             ));
         }
     }
 
     #[cfg(target_os = "windows")]
     {
-        let _ = model_id;
+        let _ = (model_id, static_tile_size);
         #[cfg(feature = "tensorrt")]
         {
-            let trt = ort::ep::TensorRT::default()
-                .with_fp16(true)
-                .build();
+            let trt = ort::ep::TensorRT::default().with_fp16(true).build();
             candidates.push((
                 ExecutionProviderKind::TensorRt,
                 vec![trt, ort::ep::CPU::default().build()],
@@ -462,7 +642,7 @@ pub fn platform_ep_candidates(
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let _ = (model_id, eco_mode);
+        let _ = (model_id, eco_mode, static_tile_size);
         #[cfg(feature = "cuda")]
         {
             let cuda = ort::ep::CUDA::default().build();
@@ -483,13 +663,14 @@ pub fn platform_ep_candidates(
 }
 
 #[cfg(target_os = "macos")]
-fn coreml_model_cache_dir() -> Option<String> {
+fn coreml_model_cache_dir(sub_key: &str) -> Option<String> {
     let home = std::env::var_os("HOME")?;
     let dir = PathBuf::from(home)
         .join("Library")
         .join("Caches")
         .join("Upscaler")
-        .join("coreml_cache");
+        .join("coreml_cache_v2")
+        .join(sub_key);
     if std::fs::create_dir_all(&dir).is_ok() {
         dir.to_str().map(|s| s.to_string())
     } else {
@@ -514,7 +695,20 @@ fn inspect_model_io(session: &Session, model_id: &str) -> Result<ModelIoInfo> {
 
     let scale_factor = match (in_hw, out_hw) {
         (Some((ih, iw)), Some((oh, ow))) if ih > 0 && iw > 0 && oh >= ih && ow >= iw => {
-            (oh / ih).max(1)
+            let s = (oh / ih).max(1);
+            // Note: When `batch_size, height, width` share symbolic names between input and output
+            // (as in `4x-UltraSharp-fp16.onnx`), overriding input `height=256` makes metadata report
+            // `oh=256` even though actual Conv/Resize ops output `1024` (4x). Guard against false `1x`!
+            if s == 1 {
+                let id_scale = infer_scale_from_model_id(model_id);
+                if id_scale > 1 {
+                    id_scale
+                } else {
+                    1
+                }
+            } else {
+                s
+            }
         }
         _ => infer_scale_from_model_id(model_id),
     };
@@ -557,6 +751,176 @@ fn extract_tensor_dtype_and_hw(
     }
 }
 
+/// Lightweight zero-dependency ONNX protobuf scanner that extracts the 4D `[N, C, H, W]`
+/// symbolic `dim_param` names from `ModelProto.graph.input[0]` in `< 0.1 ms` (skipping weight blobs).
+pub fn extract_onnx_symbolic_input_dims(onnx_bytes: &[u8]) -> Option<SymbolicInputDims> {
+    let (_, graph_range) = find_first_len_field(onnx_bytes, 0, onnx_bytes.len(), 7)?;
+    let (_, input_range) = find_first_len_field(onnx_bytes, graph_range.0, graph_range.1, 11)?;
+    let dims = parse_value_info_dims(onnx_bytes, input_range.0, input_range.1)?;
+    if dims.len() != 4 {
+        return None;
+    }
+    Some(SymbolicInputDims {
+        batch_param: dims[0].clone(),
+        height_param: dims[2].clone(),
+        width_param: dims[3].clone(),
+    })
+}
+
+fn infer_scale_from_onnx_bytes(onnx_bytes: &[u8]) -> Option<u32> {
+    let (_, graph_range) = find_first_len_field(onnx_bytes, 0, onnx_bytes.len(), 7)?;
+    let (_, in_range) = find_first_len_field(onnx_bytes, graph_range.0, graph_range.1, 11)?;
+    let (_, out_range) = find_first_len_field(onnx_bytes, graph_range.0, graph_range.1, 12)?;
+    let in_dims = parse_value_info_dim_values(onnx_bytes, in_range.0, in_range.1)?;
+    let out_dims = parse_value_info_dim_values(onnx_bytes, out_range.0, out_range.1)?;
+    if in_dims.len() == 4 && out_dims.len() == 4 {
+        if let (Some(ih), Some(oh)) = (in_dims[2], out_dims[2]) {
+            if ih > 0 && oh >= ih {
+                return Some((oh / ih).max(1) as u32);
+            }
+        }
+    }
+    None
+}
+
+fn read_pb_varint(buf: &[u8], mut pos: usize, end: usize) -> Option<(u64, usize)> {
+    let mut res = 0u64;
+    let mut shift = 0u32;
+    while pos < end && shift < 64 {
+        let b = buf[pos];
+        pos += 1;
+        res |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Some((res, pos));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn skip_pb_field(buf: &[u8], pos: usize, end: usize, wire_type: u64) -> Option<usize> {
+    match wire_type {
+        0 => read_pb_varint(buf, pos, end).map(|(_, p)| p),
+        1 => pos.checked_add(8).filter(|&p| p <= end),
+        2 => {
+            let (len, p) = read_pb_varint(buf, pos, end)?;
+            p.checked_add(len as usize).filter(|&next| next <= end)
+        }
+        5 => pos.checked_add(4).filter(|&p| p <= end),
+        _ => None,
+    }
+}
+
+fn find_first_len_field(
+    buf: &[u8],
+    mut pos: usize,
+    end: usize,
+    target_field: u64,
+) -> Option<(u64, (usize, usize))> {
+    while pos < end {
+        let (tag, p) = read_pb_varint(buf, pos, end)?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 7;
+        if field_num == target_field && wire_type == 2 {
+            let (len, data_start) = read_pb_varint(buf, p, end)?;
+            let data_end = data_start.checked_add(len as usize)?;
+            if data_end <= end {
+                return Some((field_num, (data_start, data_end)));
+            }
+            return None;
+        }
+        pos = skip_pb_field(buf, p, end, wire_type)?;
+    }
+    None
+}
+
+fn parse_value_info_dims(buf: &[u8], start: usize, end: usize) -> Option<Vec<Option<String>>> {
+    let (_, type_range) = find_first_len_field(buf, start, end, 2)?;
+    let (_, tensor_range) = find_first_len_field(buf, type_range.0, type_range.1, 1)?;
+    let (_, shape_range) = find_first_len_field(buf, tensor_range.0, tensor_range.1, 2)?;
+
+    let mut dims = Vec::new();
+    let mut pos = shape_range.0;
+    while pos < shape_range.1 {
+        let (tag, p) = read_pb_varint(buf, pos, shape_range.1)?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 7;
+        if field_num == 1 && wire_type == 2 {
+            let (len, d_start) = read_pb_varint(buf, p, shape_range.1)?;
+            let d_end = d_start.checked_add(len as usize)?;
+            if d_end > shape_range.1 {
+                return None;
+            }
+            let mut sym: Option<String> = None;
+            let mut dpos = d_start;
+            while dpos < d_end {
+                let (dtag, dp) = read_pb_varint(buf, dpos, d_end)?;
+                let dfn = dtag >> 3;
+                let dwt = dtag & 7;
+                if dfn == 2 && dwt == 2 {
+                    let (slen, s_start) = read_pb_varint(buf, dp, d_end)?;
+                    let s_end = s_start.checked_add(slen as usize)?;
+                    if s_end <= d_end {
+                        if let Ok(s) = std::str::from_utf8(&buf[s_start..s_end]) {
+                            if !s.is_empty() {
+                                sym = Some(s.to_string());
+                            }
+                        }
+                    }
+                    dpos = s_end;
+                } else {
+                    dpos = skip_pb_field(buf, dp, d_end, dwt)?;
+                }
+            }
+            dims.push(sym);
+            pos = d_end;
+        } else {
+            pos = skip_pb_field(buf, p, shape_range.1, wire_type)?;
+        }
+    }
+    Some(dims)
+}
+
+fn parse_value_info_dim_values(buf: &[u8], start: usize, end: usize) -> Option<Vec<Option<i64>>> {
+    let (_, type_range) = find_first_len_field(buf, start, end, 2)?;
+    let (_, tensor_range) = find_first_len_field(buf, type_range.0, type_range.1, 1)?;
+    let (_, shape_range) = find_first_len_field(buf, tensor_range.0, tensor_range.1, 2)?;
+
+    let mut dims = Vec::new();
+    let mut pos = shape_range.0;
+    while pos < shape_range.1 {
+        let (tag, p) = read_pb_varint(buf, pos, shape_range.1)?;
+        let field_num = tag >> 3;
+        let wire_type = tag & 7;
+        if field_num == 1 && wire_type == 2 {
+            let (len, d_start) = read_pb_varint(buf, p, shape_range.1)?;
+            let d_end = d_start.checked_add(len as usize)?;
+            if d_end > shape_range.1 {
+                return None;
+            }
+            let mut val: Option<i64> = None;
+            let mut dpos = d_start;
+            while dpos < d_end {
+                let (dtag, dp) = read_pb_varint(buf, dpos, d_end)?;
+                let dfn = dtag >> 3;
+                let dwt = dtag & 7;
+                if dfn == 1 && dwt == 0 {
+                    let (v, next) = read_pb_varint(buf, dp, d_end)?;
+                    val = Some(v as i64);
+                    dpos = next;
+                } else {
+                    dpos = skip_pb_field(buf, dp, d_end, dwt)?;
+                }
+            }
+            dims.push(val);
+            pos = d_end;
+        } else {
+            pos = skip_pb_field(buf, p, shape_range.1, wire_type)?;
+        }
+    }
+    Some(dims)
+}
+
 /// Infer default upscale factor from model identifier when spatial dims are dynamic (`-1`).
 pub fn infer_scale_from_model_id(model_id: &str) -> u32 {
     let lower = model_id.to_ascii_lowercase();
@@ -574,8 +938,6 @@ pub fn infer_scale_from_model_id(model_id: &str) -> u32 {
 }
 
 fn estimate_session_ram_bytes(model_file_bytes: u64, dtype: TensorDtype) -> u64 {
-    // ONNX session holds deserialized weights + compiled EP graph + activation scratchpad.
-    // Typically ~2.5x model weights for FP16 and ~3.5x for FP32, with a 64 MB floor for non-trivial sessions.
     let mult = match dtype {
         TensorDtype::Float16 => 3u64,
         TensorDtype::Float32 => 4u64,
@@ -637,13 +999,6 @@ pub fn default_models_dir() -> PathBuf {
 }
 
 /// Resolve the local ONNX model file path for `model_id`.
-///
-/// Search order:
-/// 1. Direct path if `model_id` already points to an existing file.
-/// 2. `UPSCALER_MODELS_DIR` environment variable override.
-/// 3. Configured `models_dir` (or platform default `~/Library/Application Support/Upscaler/models` / `%LOCALAPPDATA%\Upscaler\models`).
-/// 4. Configured `bundled_dir` (if provided).
-/// 5. Bundled resource locations (`resources/models/<file>`, `src-tauri/resources/models/<file>`, next to executable).
 pub fn resolve_model_file(
     model_id: &str,
     models_dir: Option<&Path>,
@@ -657,7 +1012,6 @@ pub fn resolve_model_file(
     let filename = canonical_onnx_filename(model_id);
     let mut searched: Vec<PathBuf> = Vec::new();
 
-    // 1. Environment variable override (`UPSCALER_MODELS_DIR`)
     if let Ok(env_dir) = std::env::var("UPSCALER_MODELS_DIR") {
         if !env_dir.trim().is_empty() {
             let p = PathBuf::from(env_dir).join(&filename);
@@ -668,7 +1022,6 @@ pub fn resolve_model_file(
         }
     }
 
-    // 2. User models_dir (explicit or platform default)
     let user_dir = models_dir
         .map(Path::to_path_buf)
         .unwrap_or_else(default_models_dir);
@@ -678,7 +1031,6 @@ pub fn resolve_model_file(
     }
     searched.push(user_path);
 
-    // 3. Explicit bundled_dir
     if let Some(bdir) = bundled_dir {
         let p = bdir.join(&filename);
         if p.is_file() {
@@ -687,7 +1039,6 @@ pub fn resolve_model_file(
         searched.push(p);
     }
 
-    // 4. Relative / bundled resource locations
     let mut resource_candidates = vec![
         PathBuf::from("resources").join("models").join(&filename),
         PathBuf::from("src-tauri")
@@ -699,7 +1050,6 @@ pub fn resolve_model_file(
     if let Ok(exe) = std::env::current_exe() {
         if let Some(exe_dir) = exe.parent() {
             resource_candidates.push(exe_dir.join("resources").join("models").join(&filename));
-            // macOS `.app/Contents/MacOS/<bin>` -> `../Resources/resources/models/<file>`
             resource_candidates.push(
                 exe_dir
                     .join("..")

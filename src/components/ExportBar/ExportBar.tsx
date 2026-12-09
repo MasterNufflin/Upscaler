@@ -43,6 +43,7 @@ export const ExportBar: React.FC = () => {
   const exportBusy = useAppStore((s) => s.exportBusy);
   const batchProgress = useAppStore((s) => s.batchProgress);
   const setExportBusy = useAppStore((s) => s.setExportBusy);
+  const resetQueueStatuses = useAppStore((s) => s.resetQueueStatuses);
   const cancelActiveJob = useAppStore((s) => s.cancelActiveJob);
   const setModelManagerOpen = useAppStore((s) => s.setModelManagerOpen);
   const showToast = useAppStore((s) => s.showToast);
@@ -92,7 +93,11 @@ export const ExportBar: React.FC = () => {
         `Сохранено за ${elapsedMs < 1000 ? `${elapsedMs} мс` : `${(elapsedMs / 1000).toFixed(1)} с`}`,
       );
     } catch (err) {
-      showToast("error", `Ошибка экспорта: ${String(err)}`);
+      if (String(err).toLowerCase().includes("cancel")) {
+        showToast("info", "Экспорт отменён");
+      } else {
+        showToast("error", `Ошибка экспорта: ${String(err)}`);
+      }
     } finally {
       setExportBusy(false);
     }
@@ -111,6 +116,7 @@ export const ExportBar: React.FC = () => {
     }
 
     setExportBusy(true);
+    resetQueueStatuses();
     try {
       const dir = await exportBatchFolder(
         queue.map((i) => i.id),
@@ -120,7 +126,11 @@ export const ExportBar: React.FC = () => {
       );
       showToast("success", `Готово! Экспортировано в папку: ${dir}`);
     } catch (err) {
-      showToast("error", `Ошибка пакетного экспорта: ${String(err)}`);
+      if (String(err).toLowerCase().includes("cancel")) {
+        showToast("info", "Экспорт отменён");
+      } else {
+        showToast("error", `Ошибка пакетного экспорта: ${String(err)}`);
+      }
     } finally {
       setExportBusy(false);
     }
@@ -139,6 +149,7 @@ export const ExportBar: React.FC = () => {
     }
 
     setExportBusy(true);
+    resetQueueStatuses();
     try {
       const saved = await exportBatchZip(
         queue.map((i) => i.id),
@@ -148,7 +159,11 @@ export const ExportBar: React.FC = () => {
       );
       showToast("success", `ZIP-архив создан: ${saved}`);
     } catch (err) {
-      showToast("error", `Ошибка создания ZIP: ${String(err)}`);
+      if (String(err).toLowerCase().includes("cancel")) {
+        showToast("info", "Экспорт отменён");
+      } else {
+        showToast("error", `Ошибка создания ZIP: ${String(err)}`);
+      }
     } finally {
       setExportBusy(false);
     }

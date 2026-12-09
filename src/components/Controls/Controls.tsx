@@ -97,6 +97,7 @@ export const Controls: React.FC = () => {
   const queue = useAppStore((s) => s.queue);
   const selectedItemId = useAppStore((s) => s.selectedItemId);
   const previewOut = useAppStore((s) => s.previewOut);
+  const previewTier = useAppStore((s) => s.previewTier);
 
   const setConfig = useAppStore((s) => s.setConfig);
   const replaceConfig = useAppStore((s) => s.replaceConfig);
@@ -153,12 +154,20 @@ export const Controls: React.FC = () => {
   useEffect(() => {
     if (prevPostKeyRef.current === postKey) return;
     prevPostKeyRef.current = postKey;
-    if (!selectedItemId || config.tier === "math" || !previewOut) return;
+    // Only refresh post-processing when the visible output really came from the current AI tier
+    // (otherwise a cache miss would silently launch a full-image neural run).
+    if (
+      !selectedItemId ||
+      config.tier === "math" ||
+      !previewOut ||
+      previewTier !== config.tier
+    )
+      return;
     const timer = window.setTimeout(() => {
       void requestPreview(previewOut.isRoi ? previewOut.roi : null);
     }, 120);
     return () => window.clearTimeout(timer);
-  }, [postKey, selectedItemId, config.tier, previewOut, requestPreview]);
+  }, [postKey, selectedItemId, config.tier, previewOut, previewTier, requestPreview]);
 
   const setTier = (tier: ProcessingTier) => {
     setShowPresetsTab(false);
@@ -730,25 +739,11 @@ export const Controls: React.FC = () => {
                     }
                     className="w-full px-2 py-1 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500"
                   >
-                    <option value={0}>Авто (по RAM)</option>
-                    <option value={256}>256 px (ANE)</option>
-                    <option value={512}>512 px (GPU)</option>
+                    <option value={0}>Авто (256 px — быстрее всего на Mac)</option>
+                    <option value={256}>256 px (ANE / кэш компиляции)</option>
+                    <option value={512}>512 px (медленный первый запуск)</option>
                   </select>
                 </div>
-
-                <label className="flex items-center justify-between px-2.5 py-1 mt-4 rounded-md bg-zinc-950/60 border border-zinc-800 cursor-pointer">
-                  <span className="text-[11px] text-zinc-300">FP16</span>
-                  <input
-                    type="checkbox"
-                    checked={config.aiOnnx.useFp16}
-                    onChange={(e) =>
-                      setConfig({
-                        aiOnnx: { ...config.aiOnnx, useFp16: e.target.checked },
-                      })
-                    }
-                    className="accent-indigo-500"
-                  />
-                </label>
               </div>
             </>
           )}

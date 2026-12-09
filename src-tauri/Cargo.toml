@@ -60,3 +60,17 @@ upscaler-gpu.workspace = true
 upscaler-ai-onnx.workspace = true
 upscaler-ai-diffusion.workspace = true
 upscaler-models.workspace = true
+
+# Optimize dev builds (`tauri dev`) so pixel packing, f16 conversions, and Hann tile blending
+# run at near-release speed instead of 20-40x slower unoptimized debug loops.
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+

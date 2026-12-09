@@ -441,7 +441,7 @@ fn test_real_installed_models_if_present() {
         return;
     }
 
-    for model_id in ["4x-ultrasharp-fp16", "swinir-m-x4-fp16"] {
+    for model_id in ["4x-ultrasharp-fp16", "realesrgan-x4plus-fp16", "swinir-m-x4-fp16"] {
         if resolve_model_file(model_id, Some(&models_dir), None).is_err() {
             continue;
         }

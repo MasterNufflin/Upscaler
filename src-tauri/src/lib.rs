@@ -120,6 +120,7 @@ pub fn run() {
             commands::get_hardware_info,
             commands::add_files_to_queue,
             commands::remove_queue_item,
+            commands::prepare_original,
             commands::clear_queue,
             commands::render_preview,
             commands::cancel_preview,

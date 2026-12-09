@@ -52,6 +52,18 @@ pub fn remove_queue_item(item_id: String, state: State<'_, AppState>) {
     state.remove_queue_item(&item_id);
 }
 
+/// 4b. Make sure the full-res original is cached for `preview://` and return its key.
+#[tauri::command]
+pub async fn prepare_original(
+    item_id: String,
+    state: State<'_, AppState>,
+) -> Result<String, UpscalerError> {
+    let st = state.inner().clone();
+    tokio::task::spawn_blocking(move || st.prepare_original(&item_id))
+        .await
+        .map_err(|e| UpscalerError::Other(format!("Prepare original task panicked: {e}")))?
+}
+
 /// 5. Clear the entire queue and release all cached frames/previews.
 #[tauri::command]
 pub fn clear_queue(state: State<'_, AppState>) {
@@ -143,6 +155,7 @@ pub async fn export_batch_folder(
         let _ = app.emit(EVENT_UPSCALER_PROGRESS, &ev);
     });
 
+    let out_display = output_dir.clone();
     let summary = state
         .run_batch_export(
             item_ids,
@@ -166,7 +179,7 @@ pub async fn export_batch_folder(
         ));
     }
 
-    Ok(summary.job_id)
+    Ok(out_display)
 }
 
 /// 9. Run `BatchPipeline` asynchronously streaming all `item_ids` directly into a ZIP archive on disk,
@@ -184,6 +197,7 @@ pub async fn export_batch_zip(
         let _ = app.emit(EVENT_UPSCALER_PROGRESS, &ev);
     });
 
+    let zip_display = zip_path.clone();
     let summary = state
         .run_batch_export(
             item_ids,
@@ -207,7 +221,7 @@ pub async fn export_batch_zip(
         ));
     }
 
-    Ok(summary.job_id)
+    Ok(zip_display)
 }
 
 /// 10. Cancel an active batch export or download job (`job_id` or `"current"`).

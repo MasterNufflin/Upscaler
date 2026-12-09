@@ -25,6 +25,8 @@ export interface RenderPreviewResult {
   height: number;
   elapsedMs: number;
   isRoi: boolean;
+  /** Real execution backend (e.g. "CoreML (ANE+GPU)", "Metal GPU (WebGPU)", "CPU"). */
+  backend?: string;
 }
 
 export interface ModelDownloadEvent {
@@ -431,6 +433,21 @@ export async function addFilesToQueue(
     });
   }
   return invoke<BatchItemInfo[]>("add_files_to_queue", { paths, config });
+}
+
+/** Ensure the full-resolution original is available over `preview://` and return its key. */
+export async function prepareOriginal(itemId: string): Promise<string> {
+  if (!isTauriRuntime()) {
+    const key = `${itemId}:orig`;
+    if (!browserPreviewCache.has(key)) {
+      browserPreviewCache.set(
+        key,
+        generateSyntheticFrame(640, 480, false, false, { x: 0, y: 0, width: 640, height: 480 }),
+      );
+    }
+    return key;
+  }
+  return invoke<string>("prepare_original", { itemId });
 }
 
 export async function removeQueueItem(itemId: string): Promise<void> {

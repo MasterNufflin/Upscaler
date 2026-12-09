@@ -42,6 +42,8 @@ pub struct PreviewResult {
     pub height: u32,
     pub elapsed_ms: u64,
     pub is_roi: bool,
+    /// Real execution backend that produced this preview (e.g. "CoreML (ANE+GPU)").
+    pub backend: String,
 }
 
 /// Event payload emitted on `"upscaler:model-download"`, matching `ModelDownloadEvent` in `src/lib/ipc.ts`.
@@ -93,9 +95,12 @@ impl AiRawCacheKey {
         };
         let scale_sig = serde_json::to_string(&config.scale).unwrap_or_default();
         let pre_denoise_sig = serde_json::to_string(&config.pre_denoise).unwrap_or_default();
+        // `use_fp16` is not read by the engine (precision comes from the .onnx), so it must not bust the cache.
+        let mut onnx_for_key = config.ai_onnx.clone();
+        onnx_for_key.use_fp16 = true;
         let engine_sig = match config.tier {
             ProcessingTier::Math => serde_json::to_string(&config.math).unwrap_or_default(),
-            ProcessingTier::AiOnnx => serde_json::to_string(&config.ai_onnx).unwrap_or_default(),
+            ProcessingTier::AiOnnx => serde_json::to_string(&onnx_for_key).unwrap_or_default(),
             ProcessingTier::Diffusion => {
                 serde_json::to_string(&config.diffusion).unwrap_or_default()
             }
@@ -109,6 +114,25 @@ impl AiRawCacheKey {
             engine_sig,
             roi: roi_tuple,
         }
+    }
+}
+
+/// Batch adapter: runs ONNX + GPU supersampling only, because `BatchPipeline` already runs
+/// pre-denoise and post-process stages itself (avoids doubling them).
+struct RawOnnxEngine(Arc<OnnxUpscaleEngine>);
+
+impl UpscaleEngine for RawOnnxEngine {
+    fn name(&self) -> &str {
+        "onnx-ai-engine-raw"
+    }
+
+    fn process(
+        &self,
+        frame: &ImageFrame,
+        config: &PipelineConfig,
+        progress_cb: Option<ProgressCallback<'_>>,
+    ) -> Result<ImageFrame> {
+        self.0.process_raw_with_cancel(frame, config, progress_cb, None)
     }
 }
 
@@ -133,7 +157,8 @@ pub struct AppState {
     /// Active cancellable background jobs (batch exports and model downloads).
     pub active_jobs: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
     /// Cooperative cancellation flag for the currently running preview render.
-    pub preview_cancel: Arc<AtomicBool>,
+    /// A fresh flag is installed for every render; starting a new render cancels the previous one.
+    pub preview_cancel: Arc<parking_lot::Mutex<Arc<AtomicBool>>>,
     /// Lazily initialized Level 1 `wgpu` GPU engine (Metal / DX12 / Vulkan).
     gpu_engine: Arc<OnceLock<std::result::Result<Arc<GpuMathEngine>, String>>>,
     /// Level 2 ONNX Runtime AI upscaling engine.
@@ -188,7 +213,7 @@ impl AppState {
             ai_raw_cache: Arc::new(RwLock::new(HashMap::new())),
             preview_rev: Arc::new(AtomicU64::new(0)),
             active_jobs: Arc::new(RwLock::new(HashMap::new())),
-            preview_cancel: Arc::new(AtomicBool::new(false)),
+            preview_cancel: Arc::new(parking_lot::Mutex::new(Arc::new(AtomicBool::new(false)))),
             gpu_engine: Arc::new(OnceLock::new()),
             onnx_engine,
             diffusion_engine,
@@ -201,7 +226,8 @@ impl AppState {
     pub fn set_bundled_models_dir(&self, bundled_dir: Option<PathBuf>) {
         let mut guard = self.model_registry.write();
         let models_dir = guard.models_dir().to_path_buf();
-        *guard = ModelRegistry::with_dirs(models_dir, bundled_dir);
+        *guard = ModelRegistry::with_dirs(models_dir, bundled_dir.clone());
+        self.onnx_engine.set_bundled_dir(bundled_dir);
     }
 
     /// Lazily obtain the shared `GpuMathEngine` (initializing `wgpu` Metal/DX12/Vulkan once).
@@ -210,6 +236,11 @@ impl AppState {
             GpuMathEngine::new()
                 .map(Arc::new)
                 .map_err(|e| e.to_string())
+                .map(|g| {
+                    // GPU Lanczos4 supersampling for 4x->2x/3x/custom instead of CPU fallback.
+                    self.onnx_engine.set_gpu_engine(Arc::clone(&g));
+                    g
+                })
         });
         match res {
             Ok(engine) => Ok(Arc::clone(engine)),
@@ -379,7 +410,16 @@ impl AppState {
 
     /// Cancel the currently running preview render (checked between ONNX tiles).
     pub fn cancel_preview(&self) {
-        self.preview_cancel.store(true, Ordering::Relaxed);
+        self.preview_cancel.lock().store(true, Ordering::Relaxed);
+    }
+
+    /// Cancel any in-flight preview and install a fresh cancellation flag for the next one.
+    fn begin_preview_cancel_scope(&self) -> Arc<AtomicBool> {
+        let mut slot = self.preview_cancel.lock();
+        slot.store(true, Ordering::Relaxed);
+        let fresh = Arc::new(AtomicBool::new(false));
+        *slot = Arc::clone(&fresh);
+        fresh
     }
 
     /// Look up the file path for a queued `item_id`.
@@ -496,7 +536,15 @@ impl AppState {
         config: &PipelineConfig,
         roi: Option<RoiRect>,
     ) -> Result<(ImageFrame, ImageFrame, Option<RoiRect>)> {
-        self.process_item_frame_with_progress(item_id, src_full, config, roi, None)
+        // Exports own an independent flag so interactive previews never cancel them.
+        self.process_item_frame_cancellable(
+            item_id,
+            src_full,
+            config,
+            roi,
+            None,
+            Arc::new(AtomicBool::new(false)),
+        )
     }
 
     pub fn process_item_frame_with_progress(
@@ -506,6 +554,19 @@ impl AppState {
         config: &PipelineConfig,
         roi: Option<RoiRect>,
         progress_cb: Option<ProgressCallback<'_>>,
+    ) -> Result<(ImageFrame, ImageFrame, Option<RoiRect>)> {
+        let cancel = self.preview_cancel.lock().clone();
+        self.process_item_frame_cancellable(item_id, src_full, config, roi, progress_cb, cancel)
+    }
+
+    fn process_item_frame_cancellable(
+        &self,
+        item_id: &str,
+        src_full: &ImageFrame,
+        config: &PipelineConfig,
+        roi: Option<RoiRect>,
+        progress_cb: Option<ProgressCallback<'_>>,
+        cancel: Arc<AtomicBool>,
     ) -> Result<(ImageFrame, ImageFrame, Option<RoiRect>)> {
         let gpu = self.gpu_engine()?;
 
@@ -535,21 +596,46 @@ impl AppState {
                     self.lifecycle
                         .prepare_for_tier(ActiveModelTier::Level2Onnx, est)?;
 
-                    let pre_frame = if effective_config.pre_denoise.mode != DenoiseMode::Off {
+                    let denoise_on = effective_config.pre_denoise.mode != DenoiseMode::Off
+                        && effective_config.pre_denoise.strength > 0.001;
+                    if denoise_on {
                         if let Some(cb) = progress_cb {
                             cb(0.04, "Очистка шума (Pre-Denoise)…");
                         }
-                        gpu.apply_pre_denoise(&working_frame, &effective_config.pre_denoise)?
-                    } else {
-                        working_frame.clone()
-                    };
+                    }
 
-                    let ai_out = self.onnx_engine.process_with_cancel(
-                        &pre_frame,
-                        &effective_config,
-                        progress_cb,
-                        Some(self.preview_cancel.as_ref()),
-                    )?;
+                    let ai_out = if let Some(r) = clamped_roi {
+                        // ROI: padded crop (context for the network) -> tiled inference -> exact crop.
+                        let base: std::borrow::Cow<ImageFrame> = if denoise_on {
+                            std::borrow::Cow::Owned(
+                                gpu.apply_pre_denoise(src_full, &config.pre_denoise)?,
+                            )
+                        } else {
+                            std::borrow::Cow::Borrowed(src_full)
+                        };
+                        self.onnx_engine
+                            .process_roi_raw_with_cancel(
+                                &base,
+                                r,
+                                config,
+                                progress_cb,
+                                Some(cancel.as_ref()),
+                            )?
+                            .0
+                    } else {
+                        let pre_frame = if denoise_on {
+                            gpu.apply_pre_denoise(&working_frame, &effective_config.pre_denoise)?
+                        } else {
+                            working_frame.clone()
+                        };
+                        // Raw: pre-denoise & post-process are handled here/after, never doubled.
+                        self.onnx_engine.process_raw_with_cancel(
+                            &pre_frame,
+                            &effective_config,
+                            progress_cb,
+                            Some(cancel.as_ref()),
+                        )?
+                    };
                     self.lifecycle.touch();
                     let arc = Arc::new(ai_out);
                     self.insert_ai_raw_frame(cache_key, Arc::clone(&arc));
@@ -630,19 +716,21 @@ impl AppState {
         roi: Option<RoiRect>,
         progress_cb: Option<ProgressCallback<'_>>,
     ) -> Result<PreviewResult> {
-        self.preview_cancel.store(false, Ordering::Relaxed);
+        // Supersede (cancel) any previous in-flight preview before taking the engine locks.
+        let cancel = self.begin_preview_cancel_scope();
         if let Some(cb) = progress_cb {
             cb(0.01, "Декодирование кадра…");
         }
         let src_full = self.load_source_frame(item_id)?;
         let started = Instant::now();
 
-        let (working_orig, out_frame, clamped_roi) = self.process_item_frame_with_progress(
+        let (working_orig, out_frame, clamped_roi) = self.process_item_frame_cancellable(
             item_id,
             &src_full,
             config,
             roi,
             progress_cb,
+            cancel,
         )?;
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
@@ -705,7 +793,40 @@ impl AppState {
             height: out_frame.height,
             elapsed_ms,
             is_roi,
+            backend: self.backend_label(config),
         })
+    }
+
+    /// Human-readable engine/backend that actually executes `config.tier`.
+    fn backend_label(&self, config: &PipelineConfig) -> String {
+        match config.tier {
+            ProcessingTier::AiOnnx => self
+                .onnx_engine
+                .active_ep_display_name()
+                .unwrap_or_else(|| "ONNX".into()),
+            ProcessingTier::Diffusion => "Diffusion".into(),
+            ProcessingTier::Math => self
+                .gpu_engine()
+                .map(|g| format!("{} (wgpu)", g.adapter_info().backend))
+                .unwrap_or_else(|_| "GPU".into()),
+        }
+    }
+
+    /// Ensure `<item_id>:orig` (full-res original) is cached for `preview://` and return its key.
+    pub fn prepare_original(&self, item_id: &str) -> Result<String> {
+        let key = format!("{item_id}:orig");
+        if self.preview_cache.read().contains_key(&key) {
+            return Ok(key);
+        }
+        let src = self.load_source_frame(item_id)?;
+        self.preview_cache.write().insert(
+            key.clone(),
+            CachedPreview {
+                content_type: "application/octet-stream",
+                bytes: src.encode_binary_preview(None),
+            },
+        );
+        Ok(key)
     }
 
     /// Process a single queued item at full resolution and write to `output_path`.
@@ -719,7 +840,21 @@ impl AppState {
     ) -> Result<u64> {
         let started = Instant::now();
         let src_full = self.load_source_frame(item_id)?;
-        let (_, out_frame, _) = self.process_item_frame(item_id, &src_full, config, None)?;
+        let job_key = format!("export:{item_id}");
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.active_jobs
+            .write()
+            .insert(job_key.clone(), Arc::clone(&cancel));
+        let processed = self.process_item_frame_cancellable(
+            item_id,
+            &src_full,
+            config,
+            None,
+            None,
+            cancel,
+        );
+        self.active_jobs.write().remove(&job_key);
+        let (_, out_frame, _) = processed?;
         export_frame_to_file(&out_frame, output_path, export_config)?;
         let elapsed_ms = (started.elapsed().as_millis() as u64).max(1);
         Ok(elapsed_ms)
@@ -738,7 +873,7 @@ impl AppState {
                 let est = self.estimate_tier_memory_bytes(config);
                 self.lifecycle
                     .prepare_for_tier(ActiveModelTier::Level2Onnx, est)?;
-                Ok(BatchPipeline::new(self.onnx_engine.clone())
+                Ok(BatchPipeline::new(Arc::new(RawOnnxEngine(self.onnx_engine.clone())))
                     .with_pre_denoise(gpu.clone())
                     .with_post_process(gpu))
             }
@@ -809,8 +944,11 @@ impl AppState {
     pub fn cancel_job(&self, job_id: &str) {
         let guard = self.active_jobs.read();
         if job_id.is_empty() || job_id == "current" {
-            for flag in guard.values() {
-                flag.store(true, Ordering::Relaxed);
+            // "current" targets processing jobs only; never silently kill model downloads.
+            for (key, flag) in guard.iter() {
+                if !key.starts_with("download:") {
+                    flag.store(true, Ordering::Relaxed);
+                }
             }
         } else if let Some(flag) = guard.get(job_id) {
             flag.store(true, Ordering::Relaxed);
@@ -836,17 +974,11 @@ impl AppState {
     }
 }
 
-/// Remove superseded `:out:*`, `:roi:*`, and `:orig:roi:*` preview entries for `item_id`
-/// while preserving `<item_id>:orig` and `<item_id>:thumb`.
-fn purge_old_revisions(cache: &mut HashMap<String, CachedPreview>, item_id: &str) {
-    let out_prefix = format!("{item_id}:out:");
-    let roi_prefix = format!("{item_id}:roi:");
-    let orig_roi_prefix = format!("{item_id}:orig:roi:");
-    cache.retain(|k, _| {
-        !k.starts_with(&out_prefix)
-            && !k.starts_with(&roi_prefix)
-            && !k.starts_with(&orig_roi_prefix)
-    });
+/// Remove superseded `:out:*`, `:roi:*`, and `:orig:roi:*` preview entries for ALL items
+/// (only the latest preview is ever displayed, so multi-hundred-MB outputs of previously
+/// viewed images must not pile up), preserving `<item_id>:orig` and `<item_id>:thumb`.
+fn purge_old_revisions(cache: &mut HashMap<String, CachedPreview>, _item_id: &str) {
+    cache.retain(|k, _| !(k.contains(":out:") || k.contains(":roi:") || k.contains(":orig:roi:")));
 }
 
 /// Adjust `ScaleMode::Custom` proportionally when previewing a cropped ROI so the ROI

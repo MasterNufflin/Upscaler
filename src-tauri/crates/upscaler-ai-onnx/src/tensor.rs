@@ -23,10 +23,24 @@ pub fn pack_rgba_to_nchw_f32(frame: &ImageFrame) -> Vec<f32> {
     let (g_plane, b_plane) = gb.split_at_mut(plane);
 
     const INV_255: f32 = 1.0 / 255.0;
-    for (idx, px) in frame.data.as_chunks::<4>().0.iter().enumerate() {
-        r_plane[idx] = (px[0] as f32) * INV_255;
-        g_plane[idx] = (px[1] as f32) * INV_255;
-        b_plane[idx] = (px[2] as f32) * INV_255;
+    let pixels = frame.data.as_chunks::<4>().0;
+    if plane >= 65_536 {
+        r_plane
+            .par_iter_mut()
+            .zip(g_plane.par_iter_mut())
+            .zip(b_plane.par_iter_mut())
+            .zip(pixels.par_iter())
+            .for_each(|(((r, g), b), px)| {
+                *r = (px[0] as f32) * INV_255;
+                *g = (px[1] as f32) * INV_255;
+                *b = (px[2] as f32) * INV_255;
+            });
+    } else {
+        for (idx, px) in pixels.iter().enumerate() {
+            r_plane[idx] = (px[0] as f32) * INV_255;
+            g_plane[idx] = (px[1] as f32) * INV_255;
+            b_plane[idx] = (px[2] as f32) * INV_255;
+        }
     }
 
     out
@@ -52,12 +66,23 @@ pub fn unpack_nchw_f32_to_rgba(data: &[f32], width: u32, height: u32) -> Result<
     let b_plane = &data[2 * plane..3 * plane];
 
     let mut rgba = vec![0u8; plane * 4];
-    for idx in 0..plane {
-        let base = idx * 4;
-        rgba[base] = float_to_u8(r_plane[idx]);
-        rgba[base + 1] = float_to_u8(g_plane[idx]);
-        rgba[base + 2] = float_to_u8(b_plane[idx]);
-        rgba[base + 3] = 255;
+    if plane >= 65_536 {
+        rgba.par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(idx, dst)| {
+                dst[0] = float_to_u8(r_plane[idx]);
+                dst[1] = float_to_u8(g_plane[idx]);
+                dst[2] = float_to_u8(b_plane[idx]);
+                dst[3] = 255;
+            });
+    } else {
+        for idx in 0..plane {
+            let base = idx * 4;
+            rgba[base] = float_to_u8(r_plane[idx]);
+            rgba[base + 1] = float_to_u8(g_plane[idx]);
+            rgba[base + 2] = float_to_u8(b_plane[idx]);
+            rgba[base + 3] = 255;
+        }
     }
 
     let mut frame = ImageFrame::new_rgba8(width, height, rgba)?;
@@ -67,6 +92,16 @@ pub fn unpack_nchw_f32_to_rgba(data: &[f32], width: u32, height: u32) -> Result<
 
 /// Pack an RGBA8 `ImageFrame` into planar NCHW `[1, 3, H, W]` `half::f16` normalized to `[0.0, 1.0]`.
 pub fn pack_rgba_to_nchw_f16(frame: &ImageFrame) -> Vec<f16> {
+    // Lookup table of all 256 u8 -> normalized f16 values eliminates per-pixel float->f16 conversion!
+    static U8_TO_F16_LUT: std::sync::OnceLock<[f16; 256]> = std::sync::OnceLock::new();
+    let lut = U8_TO_F16_LUT.get_or_init(|| {
+        let mut table = [f16::ZERO; 256];
+        for (i, slot) in table.iter_mut().enumerate() {
+            *slot = f16::from_f32((i as f32) / 255.0);
+        }
+        table
+    });
+
     let w = frame.width as usize;
     let h = frame.height as usize;
     let plane = w * h;
@@ -74,11 +109,11 @@ pub fn pack_rgba_to_nchw_f16(frame: &ImageFrame) -> Vec<f16> {
     let (r_plane, gb) = out.split_at_mut(plane);
     let (g_plane, b_plane) = gb.split_at_mut(plane);
 
-    const INV_255: f32 = 1.0 / 255.0;
-    for (idx, px) in frame.data.as_chunks::<4>().0.iter().enumerate() {
-        r_plane[idx] = f16::from_f32((px[0] as f32) * INV_255);
-        g_plane[idx] = f16::from_f32((px[1] as f32) * INV_255);
-        b_plane[idx] = f16::from_f32((px[2] as f32) * INV_255);
+    let pixels = frame.data.as_chunks::<4>().0;
+    for (idx, px) in pixels.iter().enumerate() {
+        r_plane[idx] = lut[px[0] as usize];
+        g_plane[idx] = lut[px[1] as usize];
+        b_plane[idx] = lut[px[2] as usize];
     }
 
     out
@@ -104,12 +139,23 @@ pub fn unpack_nchw_f16_to_rgba(data: &[f16], width: u32, height: u32) -> Result<
     let b_plane = &data[2 * plane..3 * plane];
 
     let mut rgba = vec![0u8; plane * 4];
-    for idx in 0..plane {
-        let base = idx * 4;
-        rgba[base] = float_to_u8(r_plane[idx].to_f32());
-        rgba[base + 1] = float_to_u8(g_plane[idx].to_f32());
-        rgba[base + 2] = float_to_u8(b_plane[idx].to_f32());
-        rgba[base + 3] = 255;
+    if plane >= 65_536 {
+        rgba.par_chunks_exact_mut(4)
+            .enumerate()
+            .for_each(|(idx, dst)| {
+                dst[0] = float_to_u8(r_plane[idx].to_f32());
+                dst[1] = float_to_u8(g_plane[idx].to_f32());
+                dst[2] = float_to_u8(b_plane[idx].to_f32());
+                dst[3] = 255;
+            });
+    } else {
+        for idx in 0..plane {
+            let base = idx * 4;
+            rgba[base] = float_to_u8(r_plane[idx].to_f32());
+            rgba[base + 1] = float_to_u8(g_plane[idx].to_f32());
+            rgba[base + 2] = float_to_u8(b_plane[idx].to_f32());
+            rgba[base + 3] = 255;
+        }
     }
 
     let mut frame = ImageFrame::new_rgba8(width, height, rgba)?;

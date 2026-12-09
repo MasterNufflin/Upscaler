@@ -27,27 +27,32 @@ function frameToOffscreenCanvas(
   canvas.height = frame.height;
   const ctx = canvas.getContext("2d");
   if (!ctx) return null;
-  const copy = new Uint8ClampedArray(expected);
-  copy.set(frame.rgba.subarray(0, expected));
-  const imgData = new ImageData(copy, frame.width, frame.height);
-  ctx.putImageData(imgData, 0, 0);
+  // Zero-copy view over the fetched buffer (previously a second full-size copy was allocated).
+  const view = frame.rgba.subarray(0, expected) as Uint8ClampedArray<ArrayBuffer>;
+  ctx.putImageData(new ImageData(view, frame.width, frame.height), 0, 0);
   return canvas;
 }
+
+const checkerCache = new Map<number, HTMLCanvasElement>();
 
 function createCheckerPattern(
   ctx: CanvasRenderingContext2D,
   cellSize: number,
 ): CanvasPattern | null {
-  const tile = document.createElement("canvas");
-  tile.width = cellSize * 2;
-  tile.height = cellSize * 2;
-  const tctx = tile.getContext("2d");
-  if (!tctx) return null;
-  tctx.fillStyle = "#18181b";
-  tctx.fillRect(0, 0, tile.width, tile.height);
-  tctx.fillStyle = "#27272a";
-  tctx.fillRect(0, 0, cellSize, cellSize);
-  tctx.fillRect(cellSize, cellSize, cellSize, cellSize);
+  let tile = checkerCache.get(cellSize);
+  if (!tile) {
+    tile = document.createElement("canvas");
+    tile.width = cellSize * 2;
+    tile.height = cellSize * 2;
+    const tctx = tile.getContext("2d");
+    if (!tctx) return null;
+    tctx.fillStyle = "#18181b";
+    tctx.fillRect(0, 0, tile.width, tile.height);
+    tctx.fillStyle = "#27272a";
+    tctx.fillRect(0, 0, cellSize, cellSize);
+    tctx.fillRect(cellSize, cellSize, cellSize, cellSize);
+    checkerCache.set(cellSize, tile);
+  }
   return ctx.createPattern(tile, "repeat");
 }
 
@@ -112,6 +117,12 @@ export const Viewport: React.FC = () => {
   const activeWidth = previewOut?.width ?? previewOrig?.width ?? 0;
   const activeHeight = previewOut?.height ?? previewOrig?.height ?? 0;
   const hasAlpha = Boolean(previewOut?.hasAlpha || previewOrig?.hasAlpha);
+
+  // A new ROI (or leaving ROI mode) changes the displayed frame size: recentre so it is never off-screen.
+  useEffect(() => {
+    setPan({ x: 0, y: 0 });
+    setZoomMode("fit");
+  }, [previewIsRoi, activeWidth, activeHeight]);
 
   // Track container resize
   useEffect(() => {
@@ -365,31 +376,32 @@ export const Viewport: React.FC = () => {
     const drawX = (physW - drawW) / 2 + pan.x;
     const drawY = (physH - drawH) / 2 + pan.y;
 
-    // Visible region in active output frame coordinates
+    // Visible region in active frame coordinates (clamped so it can never invert)
     const visLeft = Math.max(0, -drawX / zoom);
     const visTop = Math.max(0, -drawY / zoom);
-    const visRight = Math.min(activeWidth, (physW - drawX) / zoom);
-    const visBottom = Math.min(activeHeight, (physH - drawY) / zoom);
+    const visRight = Math.max(visLeft, Math.min(activeWidth, (physW - drawX) / zoom));
+    const visBottom = Math.max(visTop, Math.min(activeHeight, (physH - drawY) / zoom));
 
-    const centerNormX = ((visLeft + visRight) / 2) / activeWidth;
-    const centerNormY = ((visTop + visBottom) / 2) / activeHeight;
+    const centerNormX = (visLeft + visRight) / 2 / activeWidth;
+    const centerNormY = (visTop + visBottom) / 2 / activeHeight;
 
+    // The active frame spans either the whole source or (when viewing an ROI) just that sub-rectangle.
+    const base: RoiRect =
+      previewIsRoi && previewOut
+        ? previewOut.roi
+        : { x: 0, y: 0, width: selectedItem.srcWidth, height: selectedItem.srcHeight };
     const srcW = selectedItem.srcWidth;
     const srcH = selectedItem.srcHeight;
-    const visSrcW = Math.round(((visRight - visLeft) / activeWidth) * srcW);
-    const visSrcH = Math.round(((visBottom - visTop) / activeHeight) * srcH);
+    const visSrcW = Math.round(((visRight - visLeft) / activeWidth) * base.width);
+    const visSrcH = Math.round(((visBottom - visTop) / activeHeight) * base.height);
 
-    // Cap ROI to a fast 512x512 square centered on what the user is inspecting
-    const roiW = Math.max(64, Math.min(srcW, Math.min(512, visSrcW || 512)));
-    const roiH = Math.max(64, Math.min(srcH, Math.min(512, visSrcH || 512)));
-    const roiX = Math.max(
-      0,
-      Math.min(srcW - roiW, Math.round(centerNormX * srcW - roiW / 2)),
-    );
-    const roiY = Math.max(
-      0,
-      Math.min(srcH - roiH, Math.round(centerNormY * srcH - roiH / 2)),
-    );
+    // Square-ish ROI (<=512 source px) centred on what the user is inspecting
+    const roiW = Math.max(64, Math.min(srcW, Math.min(512, visSrcW > 0 ? visSrcW : 512)));
+    const roiH = Math.max(64, Math.min(srcH, Math.min(512, visSrcH > 0 ? visSrcH : 512)));
+    const centerSrcX = base.x + centerNormX * base.width;
+    const centerSrcY = base.y + centerNormY * base.height;
+    const roiX = Math.max(0, Math.min(srcW - roiW, Math.round(centerSrcX - roiW / 2)));
+    const roiY = Math.max(0, Math.min(srcH - roiH, Math.round(centerSrcY - roiH / 2)));
 
     const roi: RoiRect = { x: roiX, y: roiY, width: roiW, height: roiH };
     void requestPreview(roi);
@@ -402,6 +414,8 @@ export const Viewport: React.FC = () => {
     zoom,
     pan.x,
     pan.y,
+    previewIsRoi,
+    previewOut,
     requestPreview,
   ]);
 
@@ -467,9 +481,8 @@ export const Viewport: React.FC = () => {
     return `${m}м ${s}с`;
   };
 
-  const backendTag = hardware
-    ? `${hardware.gpuBackend}${config.aiOnnx.useFp16 ? " FP16" : ""}`
-    : "GPU FP16";
+  const previewBackend = useAppStore((s) => s.previewBackend);
+  const backendTag = previewBackend ?? hardware?.gpuBackend ?? "GPU";
 
   const isAiOrDiffusion =
     config.tier === "aiOnnx" || config.tier === "diffusion";
@@ -658,10 +671,10 @@ export const Viewport: React.FC = () => {
             </button>
 
             <div className="absolute top-3 left-3 px-2.5 py-1 rounded-md bg-zinc-950/75 backdrop-blur-sm border border-zinc-800/80 text-[11px] font-medium text-zinc-200 pointer-events-none z-10">
-              До • {selectedItem.srcWidth}×{selectedItem.srcHeight}
+              До • {previewOrig?.width ?? selectedItem.srcWidth}×{previewOrig?.height ?? selectedItem.srcHeight}
             </div>
             <div className="absolute top-3 right-3 px-2.5 py-1 rounded-md bg-zinc-950/75 backdrop-blur-sm border border-indigo-500/40 text-[11px] font-medium text-indigo-200 pointer-events-none z-10">
-              После • {selectedItem.dstWidth}×{selectedItem.dstHeight}
+              После • {previewOut?.width ?? selectedItem.dstWidth}×{previewOut?.height ?? selectedItem.dstHeight}
             </div>
           </>
         )}
