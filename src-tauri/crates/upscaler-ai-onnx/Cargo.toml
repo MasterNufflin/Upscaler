@@ -3,12 +3,19 @@ name = "upscaler-ai-onnx"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = []
+cuda = ["ort/cuda"]
+tensorrt = ["ort/tensorrt"]
+
 [dependencies]
 upscaler-core.workspace = true
+upscaler-gpu.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 parking_lot.workspace = true
+rayon.workspace = true
 half = "2.5"
 ndarray = "0.17"
 ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls"] }

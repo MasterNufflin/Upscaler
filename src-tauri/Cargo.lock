@@ -4972,13 +4972,17 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 name = "upscaler-ai-diffusion"
 version = "0.1.0"
 dependencies = [
+ "image",
  "parking_lot",
+ "rayon",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tracing",
  "upscaler-core",
+ "upscaler-gpu",
+ "uuid",
 ]
 
 [[package]]
@@ -4989,10 +4993,12 @@ dependencies = [
  "ndarray",
  "ort",
  "parking_lot",
+ "rayon",
  "serde",
  "thiserror 2.0.21",
  "tracing",
  "upscaler-core",
+ "upscaler-gpu",
 ]
 
 [[package]]
