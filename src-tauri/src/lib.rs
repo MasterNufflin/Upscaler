@@ -78,7 +78,7 @@ pub fn run() {
         .manage(state)
         .setup(move |app| {
             // Install initial native application menu bar (File, Edit, View, Language, Window).
-            let init_menu = menu::build_app_menu(app.handle(), "ru")?;
+            let init_menu = menu::build_app_menu(app.handle(), "en")?;
             app.set_menu(init_menu)?;
             app.on_menu_event(|app_handle, event| {
                 menu::handle_menu_event(app_handle, event.id().as_ref());

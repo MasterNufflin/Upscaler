@@ -1,4 +1,8 @@
-# Upscaler
+<p align="center">
+  <img src="src-tauri/icons/icon.png" width="112" height="112" alt="Upscaler Logo" />
+</p>
+
+<h1 align="center">Upscaler</h1>
 
 <p align="center">
   <strong>Local Cross-Platform AI &amp; GPU Image Upscaler for macOS &amp; Windows</strong><br/>
@@ -68,7 +72,7 @@ Heavy generative &amp; restorative pipelines downloadable on demand from the Mod
 - **Quick ROI Fragment Preview:** Test AI/Diffusion settings on the visible viewport crop before rendering the full image, with live progress bar, percentage, elapsed timer, ETA, and instant cancellation.
 - **Batch Processing &amp; Streaming Export:** Drag &amp; drop files or folders (`PNG`, `JPEG`, `WebP`, `TIFF`, `BMP`, and `HEIC` on macOS), export individual files, batch to a folder, or stream directly into a single **ZIP archive** with ICC profile preservation and quality sliders.
 - **Eco Mode:** Throttles CPU encoding threads to keep fanless laptops (like MacBook Air) cool and quiet during large batches.
-- **Bilingual Interface (`English` / `Русский`):** Switch anytime from the top menu bar (`Language` / `Язык (Language)`).
+- **Bilingual Interface (`English` / `Українська`):** Switch anytime from the top menu bar (`Language` / `Мова (Language)`).
 
 ---
 
@@ -102,13 +106,13 @@ npm run tauri build
 ---
 
 <details>
-<summary>🇷🇺 Краткое описание на русском</summary>
+<summary>🇺🇦 Короткий опис українською</summary>
 
-**Upscaler** — локальное десктопное приложение для macOS (Apple Silicon) и Windows (x64) без облачных сервисов и настройки ComfyUI:
+**Upscaler** — локальний десктопний застосунок для macOS (Apple Silicon) та Windows (x64) без хмарних сервісів і налаштування ComfyUI:
 
-- **Уровень 1 (Быстрый GPU):** `Lanczos4`, `Iterative Lanczos`, `AMD FSR 1.0`, `Super-xBR`, `Bicubic`, `Nearest`, шумодав `Bilateral` / `GPU NLM`, резкость `AMD CAS` / `Unsharp Mask`, микроконтраст `CLAHE (CIE LAB)` и готовые/пользовательские пресеты.
-- **Уровень 2 (Классический ИИ ONNX):** встроенная модель `4x-UltraSharp (FP16)` из коробки + докачка в 1 клик (`4x-NMKD-Siax`, `Real-ESRGAN x4plus`, `BSRGAN x4`, `SwinIR-M x4`). На macOS ускоряется через **CoreML (ANE + GPU)** и **Metal WebGPU**, на Windows — через **DirectML** (+ опциональный пакет CUDA/TensorRT).
-- **Уровень 3 (Pro-реставрация):** `SeedVR2 Photo Restore 3B (FP8)` и `Ultimate Tile Diffusion (Z-Image-Turbo 2K GGUF)` с автоматической выгрузкой памяти.
-- **Вьюпорт и пакетная обработка:** шторка «До / После», честный `100% (1:1 Retina)` зум, быстрый ROI-тест фрагмента, перетаскивание папок, экспорт в PNG/JPEG/WebP, пакетный экспорт в папку или ZIP, Eco-режим и переключение языка (`English` / `Русский`) в верхнем меню **Language / Язык**.
+- **Рівень 1 (Швидкий GPU):** `Lanczos4`, `Iterative Lanczos`, `AMD FSR 1.0`, `Super-xBR`, `Bicubic`, `Nearest`, шумодав `Bilateral` / `GPU NLM`, різкість `AMD CAS` / `Unsharp Mask`, мікроконтраст `CLAHE (CIE LAB)` та готові/власні пресети.
+- **Рівень 2 (Класичний ШІ ONNX):** вбудована модель `4x-UltraSharp (FP16)` з коробки + докачування в 1 клік (`4x-NMKD-Siax`, `Real-ESRGAN x4plus`, `BSRGAN x4`, `SwinIR-M x4`). На macOS прискорюється через **CoreML (ANE + GPU)** та **Metal WebGPU**, на Windows — через **DirectML** (+ опціональний пакет CUDA/TensorRT).
+- **Рівень 3 (Pro-реставрація):** `SeedVR2 Photo Restore 3B (FP8)` та `Ultimate Tile Diffusion (Z-Image-Turbo 2K GGUF)` з автоматичним вивантаженням пам’яті.
+- **В’юпорт і пакетна обробка:** шторка «До / Після», чесний `100% (1:1 Retina)` зум, швидкий ROI-тест фрагмента, перетягування папок, експорт у PNG/JPEG/WebP, пакетний експорт у папку або ZIP, Eco-режим та перемикання мови (`English` / `Українська`) у верхньому меню **Language / Мова**.
 
 </details>

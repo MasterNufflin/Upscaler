@@ -4971,7 +4971,7 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "upscaler-ai-diffusion"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "parking_lot",
@@ -4988,7 +4988,7 @@ dependencies = [
 
 [[package]]
 name = "upscaler-ai-onnx"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "half",
  "ndarray",
@@ -5004,7 +5004,7 @@ dependencies = [
 
 [[package]]
 name = "upscaler-app"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "parking_lot",
  "serde",
@@ -5026,7 +5026,7 @@ dependencies = [
 
 [[package]]
 name = "upscaler-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "image",
@@ -5043,7 +5043,7 @@ dependencies = [
 
 [[package]]
 name = "upscaler-gpu"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytemuck",
  "parking_lot",
@@ -5057,7 +5057,7 @@ dependencies = [
 
 [[package]]
 name = "upscaler-models"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "dirs 6.0.0",
  "futures-util",

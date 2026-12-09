@@ -356,7 +356,7 @@ pub fn delete_model(model_id: String, state: State<'_, AppState>) -> Result<(), 
     state.delete_model(&model_id)
 }
 
-/// 14. Synchronize native application menu bar with the active UI language (`"en"` | `"ru"`).
+/// 14. Synchronize native application menu bar with the active UI language (`"en"` | `"uk"`).
 #[tauri::command]
 pub fn set_language(lang: String, app: AppHandle) -> Result<(), UpscalerError> {
     let norm = crate::menu::normalize_language(&lang);

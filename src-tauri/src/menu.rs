@@ -10,23 +10,24 @@ pub const EVENT_LANGUAGE_CHANGED: &str = "upscaler:language-changed";
 pub const EVENT_MENU_ACTION: &str = "upscaler:menu-action";
 
 pub fn normalize_language(lang: &str) -> &'static str {
-    if lang.trim().to_ascii_lowercase().starts_with("ru") {
-        "ru"
+    let lower = lang.trim().to_ascii_lowercase();
+    if lower.starts_with("uk") || lower.starts_with("ua") {
+        "uk"
     } else {
         "en"
     }
 }
 
 pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Result<Menu<R>> {
-    let is_ru = normalize_language(lang) == "ru";
+    let is_uk = normalize_language(lang) == "uk";
 
     // File menu
     let file_menu = {
-        let builder = SubmenuBuilder::new(app, if is_ru { "Файл" } else { "File" })
+        let builder = SubmenuBuilder::new(app, if is_uk { "Файл" } else { "File" })
             .item(
                 &MenuItemBuilder::with_id(
                     "open-files",
-                    if is_ru { "Открыть файлы…" } else { "Open Files…" },
+                    if is_uk { "Відкрити файли…" } else { "Open Files…" },
                 )
                 .accelerator("CmdOrCtrl+O")
                 .build(app)?,
@@ -34,7 +35,7 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
             .item(
                 &MenuItemBuilder::with_id(
                     "open-folder",
-                    if is_ru { "Открыть папку…" } else { "Open Folder…" },
+                    if is_uk { "Відкрити папку…" } else { "Open Folder…" },
                 )
                 .accelerator("CmdOrCtrl+Shift+O")
                 .build(app)?,
@@ -43,7 +44,7 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
             .item(
                 &MenuItemBuilder::with_id(
                     "export-current",
-                    if is_ru { "Сохранить текущее…" } else { "Export Current…" },
+                    if is_uk { "Зберегти поточне…" } else { "Export Current…" },
                 )
                 .accelerator("CmdOrCtrl+S")
                 .build(app)?,
@@ -51,14 +52,22 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
             .item(
                 &MenuItemBuilder::with_id(
                     "export-folder",
-                    if is_ru { "Экспорт пакета в папку…" } else { "Export Batch to Folder…" },
+                    if is_uk {
+                        "Експорт пакета в папку…"
+                    } else {
+                        "Export Batch to Folder…"
+                    },
                 )
                 .build(app)?,
             )
             .item(
                 &MenuItemBuilder::with_id(
                     "export-zip",
-                    if is_ru { "Экспорт пакета в ZIP…" } else { "Export Batch to ZIP…" },
+                    if is_uk {
+                        "Експорт пакета в ZIP…"
+                    } else {
+                        "Export Batch to ZIP…"
+                    },
                 )
                 .build(app)?,
             )
@@ -66,7 +75,7 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
             .item(
                 &MenuItemBuilder::with_id(
                     "model-manager",
-                    if is_ru { "Менеджер моделей…" } else { "Model Manager…" },
+                    if is_uk { "Менеджер моделей…" } else { "Model Manager…" },
                 )
                 .accelerator("CmdOrCtrl+M")
                 .build(app)?,
@@ -79,7 +88,7 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
     };
 
     // Edit menu
-    let edit_menu = SubmenuBuilder::new(app, if is_ru { "Правка" } else { "Edit" })
+    let edit_menu = SubmenuBuilder::new(app, if is_uk { "Редагування" } else { "Edit" })
         .undo()
         .redo()
         .separator()
@@ -91,11 +100,11 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
 
     // View menu
     let view_menu = {
-        let builder = SubmenuBuilder::new(app, if is_ru { "Вид" } else { "View" })
+        let builder = SubmenuBuilder::new(app, if is_uk { "Вигляд" } else { "View" })
             .item(
                 &MenuItemBuilder::with_id(
                     "zoom-fit",
-                    if is_ru { "По размеру окна" } else { "Zoom to Fit" },
+                    if is_uk { "За розміром вікна" } else { "Zoom to Fit" },
                 )
                 .accelerator("CmdOrCtrl+0")
                 .build(app)?,
@@ -120,16 +129,16 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
     // Language menu
     let language_menu = SubmenuBuilder::new(
         app,
-        if is_ru { "Язык (Language)" } else { "Language" },
+        if is_uk { "Мова (Language)" } else { "Language" },
     )
     .item(
         &CheckMenuItemBuilder::with_id("lang-en", "English")
-            .checked(!is_ru)
+            .checked(!is_uk)
             .build(app)?,
     )
     .item(
-        &CheckMenuItemBuilder::with_id("lang-ru", "Русский")
-            .checked(is_ru)
+        &CheckMenuItemBuilder::with_id("lang-uk", "Українська")
+            .checked(is_uk)
             .build(app)?,
     )
     .build()?;
@@ -160,7 +169,7 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
 
     #[cfg(target_os = "macos")]
     {
-        let window_menu = SubmenuBuilder::new(app, if is_ru { "Окно" } else { "Window" })
+        let window_menu = SubmenuBuilder::new(app, if is_uk { "Вікно" } else { "Window" })
             .minimize()
             .maximize()
             .separator()
@@ -174,8 +183,8 @@ pub fn build_app_menu<R: Runtime>(app: &AppHandle<R>, lang: &str) -> tauri::Resu
 
 pub fn handle_menu_event<R: Runtime>(app: &AppHandle<R>, id: &str) {
     match id {
-        "lang-en" | "lang-ru" => {
-            let lang = if id == "lang-ru" { "ru" } else { "en" };
+        "lang-en" | "lang-uk" => {
+            let lang = if id == "lang-uk" { "uk" } else { "en" };
             if let Ok(menu) = build_app_menu(app, lang) {
                 let _ = app.set_menu(menu);
             }
