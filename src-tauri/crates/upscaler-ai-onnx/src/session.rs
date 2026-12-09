@@ -527,7 +527,7 @@ pub fn platform_ep_candidates_with_tile(
 
         let webgpu_ep = || {
             ort::ep::WebGPU::default()
-                .with_preferred_layout(PreferredLayout::NCHW)
+                .with_preferred_layout(PreferredLayout::NHWC)
                 .with_storage_buffer_cache_mode(BufferCacheMode::Bucket)
                 .with_uniform_buffer_cache_mode(BufferCacheMode::Simple)
                 .build()
@@ -537,7 +537,7 @@ pub fn platform_ep_candidates_with_tile(
             let mut coreml_builder = ort::ep::CoreML::default()
                 .with_compute_units(units)
                 .with_model_format(ModelFormat::MLProgram)
-                .with_specialization_strategy(SpecializationStrategy::Default)
+                .with_specialization_strategy(SpecializationStrategy::FastPrediction)
                 .with_low_precision_accumulation_on_gpu(true)
                 .with_static_input_shapes(static_tile_size.is_some());
 

@@ -1070,6 +1070,45 @@ impl PostProcessEngine for GpuMathEngine {
             return Ok(frame.clone());
         }
 
+        // Guard against Metal/DX12 max_texture_dimension_2d (16384px) and multi-GB VRAM spikes
+        // on huge 4x AI outputs (e.g. 16000x12000) by running GPU post-process in 2048px tiles.
+        let max_single_dim = self.ctx.max_texture_dim.min(8192);
+        if frame.width > max_single_dim || frame.height > max_single_dim {
+            let tile_size = 2048u32.min(self.ctx.max_texture_dim);
+            let overlap = 32u32;
+            let grid = upscaler_core::tiling::TileGrid::new(
+                frame.width,
+                frame.height,
+                tile_size,
+                overlap,
+                1,
+            )?;
+            let mut acc = upscaler_core::tiling::TileAccumulator::new(
+                frame.width,
+                frame.height,
+                frame.icc_profile.clone(),
+                frame.color_space,
+            )?;
+            for tile in grid.tiles() {
+                let patch = upscaler_core::tiling::extract_tile_padded(frame, tile)?;
+                let processed = self.apply_post_process_single(&patch, clahe, sharpen)?;
+                acc.add_tile(tile, &processed)?;
+            }
+            return acc.finalize();
+        }
+
+        self.apply_post_process_single(frame, clahe, sharpen)
+    }
+}
+
+impl GpuMathEngine {
+    fn apply_post_process_single(
+        &self,
+        frame: &ImageFrame,
+        clahe: &ClaheConfig,
+        sharpen: &SharpenConfig,
+    ) -> Result<ImageFrame> {
+        let do_sharpen = sharpen.mode != SharpenMode::Off && sharpen.amount > 0.001;
         let _guard = self.exec_lock.lock();
         let src_tex = self.ctx.upload_rgba8(frame.width, frame.height, &frame.data)?;
         let mut encoder = self
