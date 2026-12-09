@@ -431,3 +431,46 @@ fn test_model_resolution_missing_returns_actionable_error() {
     let msg = err.to_string();
     assert!(msg.contains("Model Manager"), "error should mention Model Manager: {msg}");
 }
+
+#[test]
+fn test_real_installed_models_if_present() {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let models_dir = std::path::PathBuf::from(&home)
+        .join("Library/Application Support/Upscaler/models");
+    if !models_dir.is_dir() {
+        return;
+    }
+
+    for model_id in ["4x-ultrasharp-fp16", "swinir-m-x4-fp16"] {
+        if resolve_model_file(model_id, Some(&models_dir), None).is_err() {
+            continue;
+        }
+        let engine = OnnxUpscaleEngine::new().with_models_dir(&models_dir);
+        let src = make_gradient_frame(64, 64, false);
+        let cfg = PipelineConfig {
+            tier: ProcessingTier::AiOnnx,
+            scale: ScaleMode::Factor { factor: 2.0 },
+            ai_onnx: AiOnnxConfig {
+                model_id: model_id.into(),
+                tile_size: 64,
+                tile_overlap: 8,
+                use_fp16: true,
+            },
+            ..Default::default()
+        };
+        let t0 = std::time::Instant::now();
+        let out = engine
+            .process(&src, &cfg, None)
+            .unwrap_or_else(|e| panic!("Model {model_id} failed: {e}"));
+        println!(
+            "Real model '{}' OK -> {}x{} on {:?} in {:.1} ms",
+            model_id,
+            out.width,
+            out.height,
+            engine.active_ep(),
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        assert_eq!((out.width, out.height), (128, 128));
+        engine.unload();
+    }
+}

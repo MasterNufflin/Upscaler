@@ -139,7 +139,7 @@ pub fn build_catalog(
             scale_factor: 4,
             size_bytes: 35_651_584, // ~34 MB
             sha256: String::new(),
-            download_url: "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/BSRGAN.onnx".into(),
+            download_url: "https://huggingface.co/aigchacker/BSRGANx2/resolve/main/BSRGANx4.onnx".into(),
             filename: "bsrgan-x4-fp16.onnx".into(),
             bundled: false,
             min_ram_gb: 4,
@@ -187,7 +187,7 @@ pub fn build_catalog(
             scale_factor: 2,
             size_bytes: 4_831_838_208, // ~4.5 GB
             sha256: String::new(),
-            download_url: "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z-image-turbo-Q4_K_M.gguf".into(),
+            download_url: "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q4_K.gguf".into(),
             filename: "z-image-turbo-2k-q4_k_m.gguf".into(),
             bundled: false,
             min_ram_gb: 12,

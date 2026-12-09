@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 use half::f16;
 use ort::environment::Environment;
 use ort::ep::ExecutionProviderDispatch;
-use ort::session::builder::GraphOptimizationLevel;
+use ort::session::builder::{AutoDevicePolicy, GraphOptimizationLevel};
 use ort::session::Session;
 use ort::value::{Tensor, TensorElementType, ValueType};
 use upscaler_core::{ImageFrame, Result, UpscalerError};
@@ -278,6 +278,8 @@ where
         UpscalerError::Inference(format!("Failed to create CPU ONNX SessionBuilder: {e}"))
     })?;
     builder = builder
+        .with_auto_device(AutoDevicePolicy::PreferCPU)
+        .unwrap_or_else(|e| e.recover())
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .unwrap_or_else(|e| e.recover())
         .with_intra_threads(recommended_cpu_threads(eco_mode))
@@ -315,6 +317,8 @@ where
         };
 
         builder = builder
+            .with_auto_device(AutoDevicePolicy::PreferCPU)
+            .unwrap_or_else(|e| e.recover())
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .unwrap_or_else(|e| e.recover());
 
