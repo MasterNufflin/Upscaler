@@ -1,0 +1,13 @@
+[package]
+name = "upscaler-ai-diffusion"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+upscaler-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true

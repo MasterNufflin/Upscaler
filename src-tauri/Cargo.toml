@@ -1,0 +1,62 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/upscaler-core",
+    "crates/upscaler-gpu",
+    "crates/upscaler-ai-onnx",
+    "crates/upscaler-ai-diffusion",
+    "crates/upscaler-models",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+[workspace.dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.45", features = ["full"] }
+rayon = "1.10"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+bytemuck = { version = "1.22", features = ["derive"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+parking_lot = "0.12"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "tiff"] }
+upscaler-core = { path = "crates/upscaler-core" }
+upscaler-gpu = { path = "crates/upscaler-gpu" }
+upscaler-ai-onnx = { path = "crates/upscaler-ai-onnx" }
+upscaler-ai-diffusion = { path = "crates/upscaler-ai-diffusion" }
+upscaler-models = { path = "crates/upscaler-models" }
+
+[package]
+name = "upscaler-app"
+version.workspace = true
+edition.workspace = true
+description = "Local cross-platform image upscaler"
+
+[lib]
+name = "upscaler_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-fs = "2"
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+uuid.workspace = true
+upscaler-core.workspace = true
+upscaler-gpu.workspace = true
+upscaler-ai-onnx.workspace = true
+upscaler-ai-diffusion.workspace = true
+upscaler-models.workspace = true

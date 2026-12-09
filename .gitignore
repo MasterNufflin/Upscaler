@@ -1,0 +1,27 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Build outputs
+dist/
+dist-ssr/
+src-tauri/target/
+*.local
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/*
+!.vscode/extensions.json
+.idea/
+
+# Large downloaded models & runtime caches (bundled 4x-UltraSharp kept out of git if >50MB, or tracked via script)
+src-tauri/resources/models/*.onnx
+src-tauri/resources/models/*.gguf
+src-tauri/resources/models/*.safetensors
+*.dmg
+*.msi
+*.exe
+*.app

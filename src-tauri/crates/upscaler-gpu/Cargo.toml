@@ -1,0 +1,16 @@
+[package]
+name = "upscaler-gpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+upscaler-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+bytemuck.workspace = true
+parking_lot.workspace = true
+wgpu = "24.0"
+pollster = "0.4"
+half = { version = "2.5", features = ["bytemuck"] }
+fast_image_resize = "5.1"

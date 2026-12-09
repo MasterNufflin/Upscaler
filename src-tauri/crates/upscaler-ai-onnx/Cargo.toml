@@ -1,0 +1,20 @@
+[package]
+name = "upscaler-ai-onnx"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+upscaler-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+half = "2.5"
+ndarray = "0.17"
+ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls", "coreml"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+ort = { version = "2.0.0-rc.9", features = ["ndarray", "half", "download-binaries", "tls-rustls", "directml"] }
