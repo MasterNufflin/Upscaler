@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, State};
 use upscaler_core::{
     built_in_presets, BatchItemInfo, BatchOutputTarget, BatchProgressSink, ExportConfig,
-    HardwareInfo, ModelDescriptor, PipelineConfig, Preset, ProgressEvent, RoiRect, UpscalerError,
+    HardwareInfo, ModelDescriptor, PipelineConfig, Preset, ProgressEvent, ProgressStage, RoiRect,
+    UpscalerError,
 };
 use upscaler_models::ModelDownloader;
 
@@ -64,12 +65,42 @@ pub async fn render_preview(
     item_id: String,
     config: PipelineConfig,
     roi: Option<RoiRect>,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<PreviewResult, UpscalerError> {
     let st = state.inner().clone();
-    tokio::task::spawn_blocking(move || st.render_preview_sync(&item_id, &config, roi))
-        .await
-        .map_err(|e| UpscalerError::Other(format!("Preview render task panicked: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        let cb_item_id = item_id.clone();
+        let cb_app = app.clone();
+        let cb = move |progress: f32, msg: &str| {
+            let p = progress.clamp(0.0, 1.0);
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let eta_ms = if p >= 0.05 && p < 0.995 && elapsed_ms >= 100 {
+                let remaining = (elapsed_ms as f64) * ((1.0 - p as f64) / (p as f64));
+                Some(remaining.round() as u64)
+            } else {
+                None
+            };
+            let ev = ProgressEvent {
+                job_id: "preview".to_string(),
+                item_id: cb_item_id.clone(),
+                stage: if p >= 1.0 {
+                    ProgressStage::Completed
+                } else {
+                    ProgressStage::Upscaling
+                },
+                progress: p,
+                elapsed_ms,
+                eta_ms,
+                message: Some(msg.to_string()),
+            };
+            let _ = cb_app.emit(EVENT_UPSCALER_PROGRESS, &ev);
+        };
+        st.render_preview_sync_with_progress(&item_id, &config, roi, Some(&cb))
+    })
+    .await
+    .map_err(|e| UpscalerError::Other(format!("Preview render task panicked: {e}")))?
 }
 
 /// 7. Process and export a single queued item at full resolution to `output_path`.

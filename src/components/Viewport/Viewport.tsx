@@ -58,6 +58,7 @@ export const Viewport: React.FC = () => {
   const previewOrig = useAppStore((s) => s.previewOrig);
   const previewOut = useAppStore((s) => s.previewOut);
   const previewLoading = useAppStore((s) => s.previewLoading);
+  const previewProgress = useAppStore((s) => s.previewProgress);
   const previewElapsedMs = useAppStore((s) => s.previewElapsedMs);
   const previewIsRoi = useAppStore((s) => s.previewIsRoi);
   const previewError = useAppStore((s) => s.previewError);
@@ -443,6 +444,27 @@ export const Viewport: React.FC = () => {
     }
   };
 
+  const [liveElapsedMs, setLiveElapsedMs] = useState(0);
+  useEffect(() => {
+    if (!previewLoading) {
+      setLiveElapsedMs(0);
+      return;
+    }
+    const started = performance.now();
+    const timer = window.setInterval(() => {
+      setLiveElapsedMs(Math.round(performance.now() - started));
+    }, 250);
+    return () => window.clearInterval(timer);
+  }, [previewLoading]);
+
+  const formatDurationShort = (ms: number): string => {
+    const sec = ms / 1000;
+    if (sec < 60) return `${sec.toFixed(1)} с`;
+    const m = Math.floor(sec / 60);
+    const s = Math.round(sec % 60);
+    return `${m}м ${s}с`;
+  };
+
   const backendTag = hardware
     ? `${hardware.gpuBackend}${config.aiOnnx.useFp16 ? " FP16" : ""}`
     : "GPU FP16";
@@ -657,13 +679,50 @@ export const Viewport: React.FC = () => {
           </div>
         )}
 
-        {/* Loading Overlay */}
-        {previewLoading && (
-          <div className="absolute bottom-3 right-3 px-3 py-1.5 rounded-lg bg-zinc-900/90 border border-zinc-700 text-xs text-zinc-200 flex items-center gap-2 shadow-lg z-20">
-            <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400" />
-            Обработка превью…
-          </div>
-        )}
+        {/* Loading Overlay with Progress Bar, Percentage & Live ETA */}
+        {previewLoading && (() => {
+          const pct = Math.min(
+            100,
+            Math.max(0, Math.round((previewProgress?.progress ?? 0) * 100)),
+          );
+          const elapsed = Math.max(
+            liveElapsedMs,
+            previewProgress?.elapsedMs ?? 0,
+          );
+          const etaMs = previewProgress?.etaMs ?? null;
+          const stageMsg = previewProgress?.message || "Обработка превью…";
+          return (
+            <div className="absolute bottom-3 right-3 px-3.5 py-2.5 rounded-xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700/90 text-xs text-zinc-200 shadow-2xl z-20 min-w-[230px] space-y-1.5">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
+                  <span className="truncate text-[11px] font-medium text-zinc-100">
+                    {stageMsg}
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] font-semibold text-indigo-300 tabular-nums shrink-0">
+                  {pct}%
+                </span>
+              </div>
+
+              <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-indigo-500 rounded-full transition-all duration-200 ease-out"
+                  style={{ width: `${Math.max(pct, 4)}%` }}
+                />
+              </div>
+
+              <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 tabular-nums">
+                <span>Прошло: {formatDurationShort(elapsed)}</span>
+                <span>
+                  {etaMs !== null && etaMs > 0
+                    ? `~${formatDurationShort(etaMs)} осталось`
+                    : "оценка времени…"}
+                </span>
+              </div>
+            </div>
+          );
+        })()}
 
         {/* Preview Error Banner */}
         {previewError && (

@@ -13,8 +13,8 @@ use upscaler_core::{
     is_supported_image_path, probe_image_metadata, BatchInputItem, BatchItemInfo,
     BatchOutputTarget, BatchPipeline, BatchProgressSink, BatchSummary, DenoiseMode, ExportConfig,
     ExportFormat, HardwareInfo, ImageFrame, ModelDescriptor, PipelineConfig, PostProcessEngine,
-    PreDenoiseEngine, ProcessingTier, ProgressStage, Result, RoiRect, ScaleMode, UpscaleEngine,
-    UpscalerError,
+    PreDenoiseEngine, ProcessingTier, ProgressCallback, ProgressStage, Result, RoiRect, ScaleMode,
+    UpscaleEngine, UpscalerError,
 };
 use upscaler_gpu::GpuMathEngine;
 use upscaler_models::{
@@ -488,6 +488,17 @@ impl AppState {
         config: &PipelineConfig,
         roi: Option<RoiRect>,
     ) -> Result<(ImageFrame, ImageFrame, Option<RoiRect>)> {
+        self.process_item_frame_with_progress(item_id, src_full, config, roi, None)
+    }
+
+    pub fn process_item_frame_with_progress(
+        &self,
+        item_id: &str,
+        src_full: &ImageFrame,
+        config: &PipelineConfig,
+        roi: Option<RoiRect>,
+        progress_cb: Option<ProgressCallback<'_>>,
+    ) -> Result<(ImageFrame, ImageFrame, Option<RoiRect>)> {
         let gpu = self.gpu_engine()?;
 
         let (working_frame, clamped_roi, effective_config) = if let Some(r) = roi {
@@ -500,17 +511,26 @@ impl AppState {
         };
 
         let output_frame = match effective_config.tier {
-            ProcessingTier::Math => gpu.process(&working_frame, &effective_config, None)?,
+            ProcessingTier::Math => gpu.process(&working_frame, &effective_config, progress_cb)?,
             ProcessingTier::AiOnnx => {
                 let cache_key = AiRawCacheKey::build(item_id, &effective_config, clamped_roi);
                 let raw_ai = if let Some(cached) = self.get_ai_raw_frame(&cache_key) {
+                    if let Some(cb) = progress_cb {
+                        cb(0.90, "Кэш ИИ • пост-обработка");
+                    }
                     cached
                 } else {
+                    if let Some(cb) = progress_cb {
+                        cb(0.02, "Подготовка ONNX-модели…");
+                    }
                     let est = self.estimate_tier_memory_bytes(&effective_config);
                     self.lifecycle
                         .prepare_for_tier(ActiveModelTier::Level2Onnx, est)?;
 
                     let pre_frame = if effective_config.pre_denoise.mode != DenoiseMode::Off {
+                        if let Some(cb) = progress_cb {
+                            cb(0.04, "Очистка шума (Pre-Denoise)…");
+                        }
                         gpu.apply_pre_denoise(&working_frame, &effective_config.pre_denoise)?
                     } else {
                         working_frame.clone()
@@ -518,13 +538,16 @@ impl AppState {
 
                     let ai_out = self
                         .onnx_engine
-                        .process(&pre_frame, &effective_config, None)?;
+                        .process(&pre_frame, &effective_config, progress_cb)?;
                     self.lifecycle.touch();
                     let arc = Arc::new(ai_out);
                     self.insert_ai_raw_frame(cache_key, Arc::clone(&arc));
                     arc
                 };
 
+                if let Some(cb) = progress_cb {
+                    cb(0.95, "Резкость / CLAHE на GPU…");
+                }
                 gpu.apply_post_process(
                     &raw_ai,
                     &effective_config.clahe,
@@ -534,8 +557,14 @@ impl AppState {
             ProcessingTier::Diffusion => {
                 let cache_key = AiRawCacheKey::build(item_id, &effective_config, clamped_roi);
                 let raw_diff = if let Some(cached) = self.get_ai_raw_frame(&cache_key) {
+                    if let Some(cb) = progress_cb {
+                        cb(0.90, "Кэш реставрации • пост-обработка");
+                    }
                     cached
                 } else {
+                    if let Some(cb) = progress_cb {
+                        cb(0.02, "Подготовка диффузионного движка…");
+                    }
                     let est = self.estimate_tier_memory_bytes(&effective_config);
                     self.lifecycle
                         .prepare_for_tier(ActiveModelTier::Level3Diffusion, est)?;
@@ -548,13 +577,16 @@ impl AppState {
 
                     let diff_out = self
                         .diffusion_engine
-                        .process(&pre_frame, &effective_config, None)?;
+                        .process(&pre_frame, &effective_config, progress_cb)?;
                     self.lifecycle.touch();
                     let arc = Arc::new(diff_out);
                     self.insert_ai_raw_frame(cache_key, Arc::clone(&arc));
                     arc
                 };
 
+                if let Some(cb) = progress_cb {
+                    cb(0.95, "Резкость / CLAHE на GPU…");
+                }
                 gpu.apply_post_process(
                     &raw_diff,
                     &effective_config.clahe,
@@ -563,6 +595,9 @@ impl AppState {
             }
         };
 
+        if let Some(cb) = progress_cb {
+            cb(1.0, "Готово");
+        }
         Ok((working_frame, output_frame, clamped_roi))
     }
 
@@ -574,11 +609,29 @@ impl AppState {
         config: &PipelineConfig,
         roi: Option<RoiRect>,
     ) -> Result<PreviewResult> {
+        self.render_preview_sync_with_progress(item_id, config, roi, None)
+    }
+
+    pub fn render_preview_sync_with_progress(
+        &self,
+        item_id: &str,
+        config: &PipelineConfig,
+        roi: Option<RoiRect>,
+        progress_cb: Option<ProgressCallback<'_>>,
+    ) -> Result<PreviewResult> {
+        if let Some(cb) = progress_cb {
+            cb(0.01, "Декодирование кадра…");
+        }
         let src_full = self.load_source_frame(item_id)?;
         let started = Instant::now();
 
-        let (working_orig, out_frame, clamped_roi) =
-            self.process_item_frame(item_id, &src_full, config, roi)?;
+        let (working_orig, out_frame, clamped_roi) = self.process_item_frame_with_progress(
+            item_id,
+            &src_full,
+            config,
+            roi,
+            progress_cb,
+        )?;
 
         let elapsed_ms = started.elapsed().as_millis() as u64;
         let rev = self.preview_rev.fetch_add(1, Ordering::Relaxed) + 1;

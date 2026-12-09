@@ -88,6 +88,13 @@ export interface BatchProgressState {
 
 let previewRequestSeq = 0;
 
+export interface PreviewProgressState {
+  progress: number;
+  elapsedMs: number;
+  etaMs: number | null;
+  message: string;
+}
+
 interface AppState {
   config: PipelineConfig;
   exportConfig: ExportConfig;
@@ -104,6 +111,7 @@ interface AppState {
   previewOrig: DecodedPreviewFrame | null;
   previewOut: DecodedPreviewFrame | null;
   previewLoading: boolean;
+  previewProgress: PreviewProgressState | null;
   previewElapsedMs: number | null;
   previewIsRoi: boolean;
   previewError: string | null;
@@ -162,6 +170,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   previewOrig: null,
   previewOut: null,
   previewLoading: false,
+  previewProgress: null,
   previewElapsedMs: null,
   previewIsRoi: false,
   previewError: null,
@@ -289,6 +298,21 @@ export const useAppStore = create<AppState>((set, get) => ({
     }));
 
     const unlistenProgress = await listenProgressEvents((ev: ProgressEvent) => {
+      if (ev.jobId === "preview") {
+        set((s) => {
+          if (!s.previewLoading || ev.itemId !== s.selectedItemId) return {};
+          return {
+            previewProgress: {
+              progress: ev.progress,
+              elapsedMs: ev.elapsedMs,
+              etaMs: ev.etaMs ?? null,
+              message: ev.message ?? "Обработка…",
+            },
+          };
+        });
+        return;
+      }
+
       set((s) => {
         const nextQueue = s.queue.map((item) =>
           item.id === ev.itemId
@@ -441,7 +465,16 @@ export const useAppStore = create<AppState>((set, get) => ({
     if (!selectedItemId) return;
 
     const seq = ++previewRequestSeq;
-    set({ previewLoading: true, previewError: null });
+    set({
+      previewLoading: true,
+      previewProgress: {
+        progress: 0,
+        elapsedMs: 0,
+        etaMs: null,
+        message: "Подготовка…",
+      },
+      previewError: null,
+    });
 
     try {
       const result = await renderPreview(selectedItemId, config, roi);
@@ -459,6 +492,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         previewElapsedMs: result.elapsedMs,
         previewIsRoi: result.isRoi,
         previewLoading: false,
+        previewProgress: null,
         previewError: null,
         queue: s.queue.map((item) =>
           item.id === selectedItemId && !result.isRoi
@@ -470,6 +504,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       if (seq !== previewRequestSeq) return;
       set({
         previewLoading: false,
+        previewProgress: null,
         previewError: err instanceof Error ? err.message : String(err),
       });
     }
