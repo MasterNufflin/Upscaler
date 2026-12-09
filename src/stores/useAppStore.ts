@@ -1,49 +1,554 @@
 import { create } from "zustand";
 import {
+  addFilesToQueue,
+  cancelJob,
+  clearQueue,
+  deleteModel,
+  downloadModel,
+  fetchBinaryPreview,
+  getHardwareInfo,
+  getPresets,
+  isTauriRuntime,
+  listModels,
+  listenModelDownloadEvents,
+  listenProgressEvents,
+  removeQueueItem,
+  renderPreview,
+  type ModelDownloadEvent,
+} from "../lib/ipc";
+import {
   DEFAULT_EXPORT_CONFIG,
   DEFAULT_PIPELINE_CONFIG,
   type BatchItemInfo,
+  type DecodedPreviewFrame,
   type ExportConfig,
   type HardwareInfo,
   type ModelDescriptor,
   type PipelineConfig,
   type Preset,
+  type ProgressEvent,
+  type RoiRect,
+  type ScaleMode,
 } from "../types/pipeline";
+
+const CUSTOM_PRESETS_KEY = "upscaler.customPresets.v1";
+
+function loadCustomPresets(): Preset[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = window.localStorage.getItem(CUSTOM_PRESETS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCustomPresets(presets: Preset[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(CUSTOM_PRESETS_KEY, JSON.stringify(presets));
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export function computeTargetDimensions(
+  srcW: number,
+  srcH: number,
+  scale: ScaleMode,
+): { dstWidth: number; dstHeight: number } {
+  if (scale.kind === "factor") {
+    return {
+      dstWidth: Math.max(1, Math.round(srcW * scale.factor)),
+      dstHeight: Math.max(1, Math.round(srcH * scale.factor)),
+    };
+  }
+  return {
+    dstWidth: Math.max(1, Math.round(scale.width)),
+    dstHeight: Math.max(1, Math.round(scale.height)),
+  };
+}
+
+export interface ToastNotice {
+  id: number;
+  kind: "info" | "success" | "error";
+  message: string;
+}
+
+export interface BatchProgressState {
+  jobId: string;
+  completed: number;
+  total: number;
+  progress: number;
+  etaMs: number | null;
+  message: string | null;
+}
+
+let previewRequestSeq = 0;
 
 interface AppState {
   config: PipelineConfig;
   exportConfig: ExportConfig;
   presets: Preset[];
+  customPresets: Preset[];
+  activePresetId: string | null;
   queue: BatchItemInfo[];
   selectedItemId: string | null;
   models: ModelDescriptor[];
   hardware: HardwareInfo | null;
   modelManagerOpen: boolean;
 
+  // Viewport preview state
+  previewOrig: DecodedPreviewFrame | null;
+  previewOut: DecodedPreviewFrame | null;
+  previewLoading: boolean;
+  previewElapsedMs: number | null;
+  previewIsRoi: boolean;
+  previewError: string | null;
+
+  // Export & batch progress
+  activeJobId: string | null;
+  exportBusy: boolean;
+  batchProgress: BatchProgressState | null;
+
+  // Model download progress map
+  downloadProgress: Record<string, ModelDownloadEvent>;
+
+  // Toast notification
+  toast: ToastNotice | null;
+
+  // Basic setters
   setConfig: (patch: Partial<PipelineConfig>) => void;
+  replaceConfig: (config: PipelineConfig, presetId?: string | null) => void;
   setExportConfig: (patch: Partial<ExportConfig>) => void;
   setPresets: (presets: Preset[]) => void;
   setHardware: (hw: HardwareInfo | null) => void;
   setSelectedItemId: (id: string | null) => void;
   setModelManagerOpen: (open: boolean) => void;
+  showToast: (kind: ToastNotice["kind"], message: string) => void;
+  clearToast: () => void;
+
+  // Presets
+  saveCustomPreset: (name: string, description?: string) => void;
+  deleteCustomPreset: (presetId: string) => void;
+
+  // Async actions
+  bootstrap: () => Promise<() => void>;
+  refreshModels: () => Promise<void>;
+  addFiles: (paths: string[]) => Promise<void>;
+  removeItem: (itemId: string) => Promise<void>;
+  clearAllQueue: () => Promise<void>;
+  requestPreview: (roi?: RoiRect | null) => Promise<void>;
+  startModelDownload: (modelId: string) => Promise<void>;
+  removeInstalledModel: (modelId: string) => Promise<void>;
+  setExportBusy: (busy: boolean, jobId?: string | null) => void;
+  cancelActiveJob: () => Promise<void>;
 }
 
-export const useAppStore = create<AppState>((set) => ({
+export const useAppStore = create<AppState>((set, get) => ({
   config: DEFAULT_PIPELINE_CONFIG,
   exportConfig: DEFAULT_EXPORT_CONFIG,
   presets: [],
+  customPresets: loadCustomPresets(),
+  activePresetId: null,
   queue: [],
   selectedItemId: null,
   models: [],
   hardware: null,
   modelManagerOpen: false,
 
+  previewOrig: null,
+  previewOut: null,
+  previewLoading: false,
+  previewElapsedMs: null,
+  previewIsRoi: false,
+  previewError: null,
+
+  activeJobId: null,
+  exportBusy: false,
+  batchProgress: null,
+
+  downloadProgress: {},
+  toast: null,
+
   setConfig: (patch) =>
-    set((s) => ({ config: { ...s.config, ...patch } })),
+    set((s) => {
+      const nextConfig: PipelineConfig = { ...s.config, ...patch };
+      const scaleChanged = patch.scale !== undefined;
+      const nextQueue = scaleChanged
+        ? s.queue.map((item) => ({
+            ...item,
+            ...computeTargetDimensions(
+              item.srcWidth,
+              item.srcHeight,
+              nextConfig.scale,
+            ),
+          }))
+        : s.queue;
+      return {
+        config: nextConfig,
+        queue: nextQueue,
+        activePresetId: null,
+      };
+    }),
+
+  replaceConfig: (config, presetId = null) =>
+    set((s) => ({
+      config,
+      activePresetId: presetId,
+      queue: s.queue.map((item) => ({
+        ...item,
+        ...computeTargetDimensions(item.srcWidth, item.srcHeight, config.scale),
+      })),
+    })),
+
   setExportConfig: (patch) =>
-    set((s) => ({ exportConfig: { ...s.exportConfig, ...patch } })),
+    set((s) => {
+      const nextExport = { ...s.exportConfig, ...patch };
+      const nextConfig =
+        patch.ecoMode !== undefined
+          ? { ...s.config, ecoMode: patch.ecoMode }
+          : s.config;
+      return { exportConfig: nextExport, config: nextConfig };
+    }),
+
   setPresets: (presets) => set({ presets }),
   setHardware: (hardware) => set({ hardware }),
-  setSelectedItemId: (selectedItemId) => set({ selectedItemId }),
+
+  setSelectedItemId: (selectedItemId) => {
+    set({
+      selectedItemId,
+      previewError: null,
+      previewIsRoi: false,
+    });
+    if (selectedItemId) {
+      void get().requestPreview(null);
+    } else {
+      set({ previewOrig: null, previewOut: null, previewElapsedMs: null });
+    }
+  },
+
   setModelManagerOpen: (modelManagerOpen) => set({ modelManagerOpen }),
+
+  showToast: (kind, message) => {
+    const id = Date.now();
+    set({ toast: { id, kind, message } });
+    window.setTimeout(() => {
+      if (get().toast?.id === id) {
+        set({ toast: null });
+      }
+    }, 4200);
+  },
+
+  clearToast: () => set({ toast: null }),
+
+  saveCustomPreset: (name, description = "Пользовательский пресет") => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const preset: Preset = {
+      id: `custom-${Date.now()}`,
+      name: trimmed,
+      description,
+      builtIn: false,
+      config: structuredClone(get().config),
+    };
+    const next = [...get().customPresets, preset];
+    saveCustomPresets(next);
+    set({ customPresets: next, activePresetId: preset.id });
+    get().showToast("success", `Пресет «${trimmed}» сохранён`);
+  },
+
+  deleteCustomPreset: (presetId) => {
+    const next = get().customPresets.filter((p) => p.id !== presetId);
+    saveCustomPresets(next);
+    set((s) => ({
+      customPresets: next,
+      activePresetId: s.activePresetId === presetId ? null : s.activePresetId,
+    }));
+  },
+
+  bootstrap: async () => {
+    const [presets, hardware, models] = await Promise.all([
+      getPresets().catch(() => []),
+      getHardwareInfo().catch(() => null),
+      listModels().catch(() => []),
+    ]);
+
+    set((s) => ({
+      presets,
+      hardware,
+      models,
+      exportConfig: hardware?.ecoRecommended
+        ? { ...s.exportConfig, ecoMode: true }
+        : s.exportConfig,
+      config: hardware?.ecoRecommended
+        ? { ...s.config, ecoMode: true }
+        : s.config,
+    }));
+
+    const unlistenProgress = await listenProgressEvents((ev: ProgressEvent) => {
+      set((s) => {
+        const nextQueue = s.queue.map((item) =>
+          item.id === ev.itemId
+            ? {
+                ...item,
+                status: ev.stage,
+                progress: ev.progress,
+                elapsedMs: ev.elapsedMs,
+                error:
+                  ev.stage.kind === "failed"
+                    ? (ev.message ?? "Ошибка обработки")
+                    : item.error,
+              }
+            : item,
+        );
+        const completed = nextQueue.filter(
+          (i) => i.status.kind === "completed",
+        ).length;
+        const total = nextQueue.length || 1;
+        const isTerminal =
+          ev.stage.kind === "cancelled" ||
+          (completed >= total && ev.stage.kind === "completed");
+
+        return {
+          queue: nextQueue,
+          activeJobId: isTerminal ? null : ev.jobId,
+          batchProgress: isTerminal
+            ? null
+            : {
+                jobId: ev.jobId,
+                completed,
+                total,
+                progress: ev.progress,
+                etaMs: ev.etaMs ?? null,
+                message: ev.message ?? null,
+              },
+        };
+      });
+    });
+
+    const unlistenDownload = await listenModelDownloadEvents(
+      (ev: ModelDownloadEvent) => {
+        set((s) => {
+          const nextDownloads = { ...s.downloadProgress, [ev.modelId]: ev };
+          const nextModels = s.models.map((m) => {
+            if (m.id !== ev.modelId) return m;
+            if (ev.status === "completed") {
+              return { ...m, status: { state: "installed" as const } };
+            }
+            if (ev.status.startsWith("error")) {
+              return {
+                ...m,
+                status: { state: "error" as const, message: ev.status },
+              };
+            }
+            return {
+              ...m,
+              status: {
+                state: "downloading" as const,
+                downloadedBytes: ev.downloadedBytes,
+                totalBytes: ev.totalBytes,
+              },
+            };
+          });
+          return { downloadProgress: nextDownloads, models: nextModels };
+        });
+      },
+    );
+
+    return () => {
+      unlistenProgress();
+      unlistenDownload();
+    };
+  },
+
+  refreshModels: async () => {
+    try {
+      const models = await listModels();
+      set({ models });
+    } catch (err) {
+      get().showToast(
+        "error",
+        `Не удалось обновить список моделей: ${String(err)}`,
+      );
+    }
+  },
+
+  addFiles: async (paths) => {
+    if (paths.length === 0) return;
+    try {
+      const added = await addFilesToQueue(paths, get().config);
+      if (added.length === 0) return;
+      const prevSelected = get().selectedItemId;
+      set((s) => ({
+        queue: [...s.queue, ...added],
+        selectedItemId: prevSelected ?? added[0].id,
+      }));
+      if (!prevSelected && added[0]) {
+        void get().requestPreview(null);
+      }
+    } catch (err) {
+      get().showToast("error", `Ошибка добавления файлов: ${String(err)}`);
+    }
+  },
+
+  removeItem: async (itemId) => {
+    try {
+      await removeQueueItem(itemId);
+    } catch {
+      // keep UI responsive even if backend item was already removed
+    }
+    const prevSelected = get().selectedItemId;
+    const remaining = get().queue.filter((i) => i.id !== itemId);
+    const nextSelected =
+      prevSelected === itemId ? (remaining[0]?.id ?? null) : prevSelected;
+
+    set({
+      queue: remaining,
+      selectedItemId: nextSelected,
+      ...(nextSelected === null
+        ? { previewOrig: null, previewOut: null, previewElapsedMs: null }
+        : {}),
+    });
+
+    if (prevSelected === itemId && nextSelected) {
+      void get().requestPreview(null);
+    }
+  },
+
+  clearAllQueue: async () => {
+    try {
+      await clearQueue();
+    } catch {
+      // ignore
+    }
+    set({
+      queue: [],
+      selectedItemId: null,
+      previewOrig: null,
+      previewOut: null,
+      previewElapsedMs: null,
+      previewIsRoi: false,
+      previewError: null,
+      batchProgress: null,
+    });
+  },
+
+  requestPreview: async (roi = null) => {
+    const { selectedItemId, config } = get();
+    if (!selectedItemId) return;
+
+    const seq = ++previewRequestSeq;
+    set({ previewLoading: true, previewError: null });
+
+    try {
+      const result = await renderPreview(selectedItemId, config, roi);
+      if (seq !== previewRequestSeq) return;
+
+      const [origFrame, outFrame] = await Promise.all([
+        fetchBinaryPreview(result.origKey),
+        fetchBinaryPreview(result.outKey),
+      ]);
+      if (seq !== previewRequestSeq) return;
+
+      set((s) => ({
+        previewOrig: origFrame,
+        previewOut: outFrame,
+        previewElapsedMs: result.elapsedMs,
+        previewIsRoi: result.isRoi,
+        previewLoading: false,
+        previewError: null,
+        queue: s.queue.map((item) =>
+          item.id === selectedItemId && !result.isRoi
+            ? { ...item, elapsedMs: result.elapsedMs }
+            : item,
+        ),
+      }));
+    } catch (err) {
+      if (seq !== previewRequestSeq) return;
+      set({
+        previewLoading: false,
+        previewError: err instanceof Error ? err.message : String(err),
+      });
+    }
+  },
+
+  startModelDownload: async (modelId) => {
+    set((s) => ({
+      models: s.models.map((m) =>
+        m.id === modelId
+          ? {
+              ...m,
+              status: {
+                state: "downloading",
+                downloadedBytes: 0,
+                totalBytes: m.sizeBytes,
+              },
+            }
+          : m,
+      ),
+    }));
+
+    try {
+      await downloadModel(modelId);
+      if (!isTauriRuntime()) {
+        set((s) => ({
+          models: s.models.map((m) =>
+            m.id === modelId ? { ...m, status: { state: "installed" } } : m,
+          ),
+        }));
+      } else {
+        await get().refreshModels();
+      }
+      get().showToast("success", "Модель успешно установлена");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      set((s) => ({
+        models: s.models.map((m) =>
+          m.id === modelId
+            ? { ...m, status: { state: "error", message: msg } }
+            : m,
+        ),
+      }));
+      get().showToast("error", `Ошибка загрузки модели: ${msg}`);
+    }
+  },
+
+  removeInstalledModel: async (modelId) => {
+    try {
+      await deleteModel(modelId);
+      if (!isTauriRuntime()) {
+        set((s) => ({
+          models: s.models.map((m) =>
+            m.id === modelId ? { ...m, status: { state: "notInstalled" } } : m,
+          ),
+        }));
+      } else {
+        await get().refreshModels();
+      }
+      get().showToast("info", "Модель удалена");
+    } catch (err) {
+      get().showToast("error", `Не удалось удалить модель: ${String(err)}`);
+    }
+  },
+
+  setExportBusy: (exportBusy, jobId = null) =>
+    set((s) => ({
+      exportBusy,
+      activeJobId: exportBusy ? (jobId ?? s.activeJobId) : null,
+      batchProgress: exportBusy ? s.batchProgress : null,
+    })),
+
+  cancelActiveJob: async () => {
+    const jobId = get().activeJobId ?? "current";
+    try {
+      await cancelJob(jobId);
+      set({ exportBusy: false, activeJobId: null, batchProgress: null });
+      get().showToast("info", "Обработка отменена");
+    } catch (err) {
+      get().showToast("error", `Не удалось отменить задачу: ${String(err)}`);
+    }
+  },
 }));

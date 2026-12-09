@@ -12,5 +12,3 @@ bytemuck.workspace = true
 parking_lot.workspace = true
 wgpu = "24.0"
 pollster = "0.4"
-half = { version = "2.5", features = ["bytemuck"] }
-fast_image_resize = "5.1"

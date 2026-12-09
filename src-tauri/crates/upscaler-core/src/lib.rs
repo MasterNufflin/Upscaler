@@ -1,13 +1,23 @@
+pub mod alpha;
+pub mod batch;
 pub mod config;
 pub mod error;
+pub mod export;
 pub mod frame;
+pub mod io;
 pub mod model;
 pub mod progress;
+pub mod tiling;
 pub mod traits;
 
+pub use alpha::*;
+pub use batch::*;
 pub use config::*;
 pub use error::{Result, UpscalerError};
+pub use export::*;
 pub use frame::*;
+pub use io::*;
 pub use model::*;
 pub use progress::*;
+pub use tiling::*;
 pub use traits::*;
