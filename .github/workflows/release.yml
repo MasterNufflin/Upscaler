@@ -105,7 +105,31 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build Tauri bundles & publish release assets
+      - name: Download & verify bundled 4x-UltraSharp FP16 ONNX model
+        shell: bash
+        run: |
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const path = require("path");
+            const url = "https://huggingface.co/Kim2091/UltraSharp/resolve/main/ONNX/4x-UltraSharp-fp16-opset17.onnx";
+            const dest = path.join("src-tauri", "resources", "models", "4x-UltraSharp-fp16.onnx");
+            const expectedSha = "7295b39b71f1d5882fec1ae02f55227f7ca6516f92eae6920ab2a28a39cade73";
+            (async () => {
+              fs.mkdirSync(path.dirname(dest), { recursive: true });
+              const res = await fetch(url, { redirect: "follow" });
+              if (!res.ok) throw new Error(`HTTP ${res.status} downloading ${url}`);
+              const buf = Buffer.from(await res.arrayBuffer());
+              const sha = crypto.createHash("sha256").update(buf).digest("hex");
+              if (sha !== expectedSha) {
+                throw new Error(`SHA-256 mismatch: expected ${expectedSha}, got ${sha}`);
+              }
+              fs.writeFileSync(dest, buf);
+              console.log(`Downloaded ${dest} (${buf.length} bytes, sha256=${sha})`);
+            })().catch((e) => { console.error(e); process.exit(1); });
+          '
+
+      - name: Build Tauri bundles & upload release assets
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -113,9 +137,49 @@ jobs:
           tagName: v__VERSION__
           releaseName: "Upscaler v__VERSION__"
           releaseBody: |
-            ## Upscaler Local Cross-Platform Image Upscaler
-            - **macOS (Apple Silicon `aarch64-apple-darwin`)**: `.dmg` with Metal FP16 GPU shaders & CoreML (ANE/GPU)
-            - **Windows (`x86_64-pc-windows-msvc`)**: `.msi` & NSIS `.exe` installer with DirectX 12 GPU shaders & DirectML out of the box
+            ## Upscaler — Local Cross-Platform Image Upscaler
+
+            ### Direct Downloads
+            - **macOS (Apple Silicon `aarch64-apple-darwin`)**: [`Upscaler-macOS-AppleSilicon.dmg`](https://github.com/MasterNufflin/Upscaler/releases/latest/download/Upscaler-macOS-AppleSilicon.dmg) — Metal FP16 GPU shaders, CoreML (ANE + GPU) & WebGPU
+            - **Windows (`x86_64-pc-windows-msvc`)**: [`Upscaler-Windows-x64-Setup.exe`](https://github.com/MasterNufflin/Upscaler/releases/latest/download/Upscaler-Windows-x64-Setup.exe) · [`.msi`](https://github.com/MasterNufflin/Upscaler/releases/latest/download/Upscaler-Windows-x64.msi) — DirectX 12 GPU shaders & DirectML out of the box
+
+            Includes bundled **4x-UltraSharp (FP16)** ONNX model ready for offline use.
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish:
+    name: Publish Release & Stable Asset Links
+    needs: release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Add stable asset names and publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(node -p "require('./package.json').version")
+          TAG="v${VERSION}"
+          mkdir -p release-assets
+          gh release download "$TAG" --dir release-assets
+
+          DMG=$(find release-assets -maxdepth 1 -name "*.dmg" | head -n1)
+          EXE=$(find release-assets -maxdepth 1 -name "*-setup.exe" | head -n1)
+          MSI=$(find release-assets -maxdepth 1 -name "*.msi" | head -n1)
+
+          if [ -n "$DMG" ]; then
+            cp "$DMG" release-assets/Upscaler-macOS-AppleSilicon.dmg
+            gh release upload "$TAG" release-assets/Upscaler-macOS-AppleSilicon.dmg --clobber
+          fi
+          if [ -n "$EXE" ]; then
+            cp "$EXE" release-assets/Upscaler-Windows-x64-Setup.exe
+            gh release upload "$TAG" release-assets/Upscaler-Windows-x64-Setup.exe --clobber
+          fi
+          if [ -n "$MSI" ]; then
+            cp "$MSI" release-assets/Upscaler-Windows-x64.msi
+            gh release upload "$TAG" release-assets/Upscaler-Windows-x64.msi --clobber
+          fi
+
+          gh release edit "$TAG" --draft=false --latest

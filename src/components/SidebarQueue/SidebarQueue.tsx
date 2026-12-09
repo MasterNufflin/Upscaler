@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
@@ -14,65 +14,18 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { isTauriRuntime, previewProtocolUrl } from "../../lib/ipc";
 import { useAppStore } from "../../stores/useAppStore";
-import type { BatchItemInfo, ProgressStage } from "../../types/pipeline";
+import {
+  formatStageLabel,
+  TRANSLATIONS,
+  type Language,
+} from "../../i18n/translations";
+import type { BatchItemInfo } from "../../types/pipeline";
 
-function formatElapsed(ms: number): string {
+function formatElapsed(ms: number, lang: Language): string {
   if (ms <= 0) return "";
-  if (ms < 1000) return `${ms} мс`;
-  return `${(ms / 1000).toFixed(1)} с`;
-}
-
-function stageLabel(stage: ProgressStage): {
-  text: string;
-  tone: string;
-  spinning?: boolean;
-} {
-  switch (stage.kind) {
-    case "queued":
-      return { text: "В очереди", tone: "text-zinc-400 bg-zinc-800/80" };
-    case "decoding":
-      return {
-        text: "Декод",
-        tone: "text-sky-300 bg-sky-500/15",
-        spinning: true,
-      };
-    case "preDenoise":
-      return {
-        text: "Очистка",
-        tone: "text-sky-300 bg-sky-500/15",
-        spinning: true,
-      };
-    case "upscaling":
-      return {
-        text: "Апскейл",
-        tone: "text-indigo-300 bg-indigo-500/20",
-        spinning: true,
-      };
-    case "tiling":
-      return {
-        text: `Тайл ${stage.currentTile}/${stage.totalTiles}`,
-        tone: "text-indigo-300 bg-indigo-500/20",
-        spinning: true,
-      };
-    case "postProcess":
-      return {
-        text: "Доводка",
-        tone: "text-violet-300 bg-violet-500/20",
-        spinning: true,
-      };
-    case "encoding":
-      return {
-        text: "Сохранение",
-        tone: "text-amber-300 bg-amber-500/20",
-        spinning: true,
-      };
-    case "completed":
-      return { text: "Готово", tone: "text-emerald-300 bg-emerald-500/15" };
-    case "failed":
-      return { text: "Ошибка", tone: "text-red-300 bg-red-500/15" };
-    case "cancelled":
-      return { text: "Отменено", tone: "text-zinc-400 bg-zinc-800" };
-  }
+  const u = TRANSLATIONS[lang].units;
+  if (ms < 1000) return `${ms} ${u.ms}`;
+  return `${(ms / 1000).toFixed(1)} ${u.s}`;
 }
 
 const QueueThumb: React.FC<{ item: BatchItemInfo }> = ({ item }) => {
@@ -103,6 +56,8 @@ export const SidebarQueue: React.FC = () => {
   const addFiles = useAppStore((s) => s.addFiles);
   const removeItem = useAppStore((s) => s.removeItem);
   const clearAllQueue = useAppStore((s) => s.clearAllQueue);
+  const language = useAppStore((s) => s.language);
+  const t = TRANSLATIONS[language];
 
   const [isDragOver, setIsDragOver] = useState(false);
 
@@ -141,7 +96,7 @@ export const SidebarQueue: React.FC = () => {
     };
   }, [addFiles]);
 
-  const handlePickFiles = async () => {
+  const handlePickFiles = useCallback(async () => {
     if (!isTauriRuntime()) {
       await addFiles([`photo_${queue.length + 1}.png`]);
       return;
@@ -150,7 +105,7 @@ export const SidebarQueue: React.FC = () => {
       multiple: true,
       filters: [
         {
-          name: "Изображения",
+          name: t.sidebar.imagesFilter,
           extensions: [
             "png",
             "jpg",
@@ -168,9 +123,9 @@ export const SidebarQueue: React.FC = () => {
     if (!picked) return;
     const paths = Array.isArray(picked) ? picked : [picked];
     await addFiles(paths);
-  };
+  }, [addFiles, queue.length, t.sidebar.imagesFilter]);
 
-  const handlePickFolder = async () => {
+  const handlePickFolder = useCallback(async () => {
     if (!isTauriRuntime()) {
       await addFiles([
         `folder_img_${queue.length + 1}.jpg`,
@@ -185,7 +140,17 @@ export const SidebarQueue: React.FC = () => {
     if (!picked) return;
     const paths = Array.isArray(picked) ? picked : [picked];
     await addFiles(paths);
-  };
+  }, [addFiles, queue.length]);
+
+  useEffect(() => {
+    const onMenuAction = (e: Event) => {
+      const action = (e as CustomEvent<string>).detail;
+      if (action === "open-files") void handlePickFiles();
+      else if (action === "open-folder") void handlePickFolder();
+    };
+    window.addEventListener("upscaler:menu-action", onMenuAction);
+    return () => window.removeEventListener("upscaler:menu-action", onMenuAction);
+  }, [handlePickFiles, handlePickFolder]);
 
   // HTML5 drag & drop fallback (browser dev preview)
   const handleHtmlDragOver = (e: React.DragEvent) => {
@@ -219,7 +184,7 @@ export const SidebarQueue: React.FC = () => {
       <div className="h-11 px-3 border-b border-zinc-800/80 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold tracking-wide text-zinc-200 uppercase">
-            Очередь
+            {t.sidebar.title}
           </span>
           <span className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-zinc-800 text-zinc-300">
             {queue.length}
@@ -231,7 +196,7 @@ export const SidebarQueue: React.FC = () => {
             type="button"
             onClick={() => void handlePickFiles()}
             className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors"
-            title="Добавить файлы"
+            title={t.sidebar.addFiles}
           >
             <Plus className="w-3.5 h-3.5" />
           </button>
@@ -239,7 +204,7 @@ export const SidebarQueue: React.FC = () => {
             type="button"
             onClick={() => void handlePickFolder()}
             className="p-1.5 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors"
-            title="Добавить папку"
+            title={t.sidebar.addFolder}
           >
             <FolderOpen className="w-3.5 h-3.5" />
           </button>
@@ -248,7 +213,7 @@ export const SidebarQueue: React.FC = () => {
               type="button"
               onClick={() => void clearAllQueue()}
               className="p-1.5 rounded-md text-zinc-400 hover:text-red-400 hover:bg-red-500/10 transition-colors"
-              title="Очистить очередь"
+              title={t.sidebar.clearQueue}
             >
               <Trash2 className="w-3.5 h-3.5" />
             </button>
@@ -271,10 +236,10 @@ export const SidebarQueue: React.FC = () => {
             className={`w-4 h-4 ${isDragOver ? "text-indigo-300" : "text-zinc-500"}`}
           />
           <span className="text-[11px] font-medium text-zinc-300">
-            {isDragOver ? "Отпустите файлы или папки" : "Перетащите фото / папку"}
+            {isDragOver ? t.sidebar.dropActive : t.sidebar.dropIdle}
           </span>
           <span className="text-[10px] text-zinc-500">
-            PNG, JPG, WebP, TIFF, HEIC
+            {t.sidebar.dropFormats}
           </span>
         </button>
       </div>
@@ -283,13 +248,12 @@ export const SidebarQueue: React.FC = () => {
       <div className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-1.5 min-h-0">
         {queue.length === 0 ? (
           <div className="py-10 text-center text-[11px] text-zinc-500">
-            Очередь пуста. Добавьте один или несколько файлов для пакетной
-            обработки.
+            {t.sidebar.empty}
           </div>
         ) : (
           queue.map((item) => {
             const isSelected = item.id === selectedItemId;
-            const badge = stageLabel(item.status);
+            const badge = formatStageLabel(item.status, language);
             const isWorking = Boolean(badge.spinning);
             const pct = Math.max(0, Math.min(100, Math.round(item.progress * 100)));
 
@@ -329,7 +293,7 @@ export const SidebarQueue: React.FC = () => {
                           void removeItem(item.id);
                         }}
                         className="opacity-0 group-hover:opacity-100 p-0.5 rounded text-zinc-400 hover:text-red-400 hover:bg-red-500/10 transition-all shrink-0"
-                        title="Удалить из очереди"
+                        title={t.sidebar.removeFromQueue}
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
@@ -362,7 +326,7 @@ export const SidebarQueue: React.FC = () => {
 
                       {item.elapsedMs > 0 && (
                         <span className="text-[10px] font-mono text-zinc-500 tabular-nums">
-                          {formatElapsed(item.elapsedMs)}
+                          {formatElapsed(item.elapsedMs, language)}
                         </span>
                       )}
                     </div>

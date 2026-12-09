@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod menu;
 pub mod state;
 
 use std::sync::Arc;
@@ -76,6 +77,13 @@ pub fn run() {
         .plugin(tauri_plugin_fs::init())
         .manage(state)
         .setup(move |app| {
+            // Install initial native application menu bar (File, Edit, View, Language, Window).
+            let init_menu = menu::build_app_menu(app.handle(), "ru")?;
+            app.set_menu(init_menu)?;
+            app.on_menu_event(|app_handle, event| {
+                menu::handle_menu_event(app_handle, event.id().as_ref());
+            });
+
             // Resolve bundled models directory from Tauri application resources if present.
             if let Ok(res_dir) = app.path().resource_dir() {
                 let candidate_nested = res_dir.join("resources").join("models");
@@ -131,6 +139,7 @@ pub fn run() {
             commands::list_models,
             commands::download_model,
             commands::delete_model,
+            commands::set_language,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

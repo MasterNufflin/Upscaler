@@ -14,6 +14,7 @@ import {
 import { open } from "@tauri-apps/plugin-dialog";
 import { isTauriRuntime } from "../../lib/ipc";
 import { useAppStore } from "../../stores/useAppStore";
+import { TRANSLATIONS } from "../../i18n/translations";
 import type { DecodedPreviewFrame, RoiRect } from "../../types/pipeline";
 
 function frameToOffscreenCanvas(
@@ -71,6 +72,8 @@ export const Viewport: React.FC = () => {
   const requestPreview = useAppStore((s) => s.requestPreview);
   const cancelActivePreview = useAppStore((s) => s.cancelActivePreview);
   const addFiles = useAppStore((s) => s.addFiles);
+  const language = useAppStore((s) => s.language);
+  const t = TRANSLATIONS[language];
 
   const selectedItem = useMemo(
     () => queue.find((i) => i.id === selectedItemId) ?? null,
@@ -428,7 +431,7 @@ export const Viewport: React.FC = () => {
       multiple: true,
       filters: [
         {
-          name: "Изображения",
+          name: t.viewport.imagesFilter,
           extensions: [
             "png",
             "jpg",
@@ -448,17 +451,31 @@ export const Viewport: React.FC = () => {
     await addFiles(paths);
   };
 
-  const setPresetZoom = (value: number | "fit") => {
-    if (value === "fit") {
-      setZoomMode("fit");
-      setZoom(computeFitZoom());
-      setPan({ x: 0, y: 0 });
-    } else {
-      setZoomMode("custom");
-      setZoom(value);
-      setPan({ x: 0, y: 0 });
-    }
-  };
+  const setPresetZoom = useCallback(
+    (value: number | "fit") => {
+      if (value === "fit") {
+        setZoomMode("fit");
+        setZoom(computeFitZoom());
+        setPan({ x: 0, y: 0 });
+      } else {
+        setZoomMode("custom");
+        setZoom(value);
+        setPan({ x: 0, y: 0 });
+      }
+    },
+    [computeFitZoom],
+  );
+
+  useEffect(() => {
+    const onMenuAction = (e: Event) => {
+      const action = (e as CustomEvent<string>).detail;
+      if (action === "zoom-fit") setPresetZoom("fit");
+      else if (action === "zoom-100") setPresetZoom(1.0);
+      else if (action === "zoom-200") setPresetZoom(2.0);
+    };
+    window.addEventListener("upscaler:menu-action", onMenuAction);
+    return () => window.removeEventListener("upscaler:menu-action", onMenuAction);
+  }, [setPresetZoom]);
 
   const [liveElapsedMs, setLiveElapsedMs] = useState(0);
   useEffect(() => {
@@ -475,10 +492,10 @@ export const Viewport: React.FC = () => {
 
   const formatDurationShort = (ms: number): string => {
     const sec = ms / 1000;
-    if (sec < 60) return `${sec.toFixed(1)} с`;
+    if (sec < 60) return `${sec.toFixed(1)} ${t.units.s}`;
     const m = Math.floor(sec / 60);
     const s = Math.round(sec % 60);
-    return `${m}м ${s}с`;
+    return `${m}${t.units.m} ${s}${t.units.s}`;
   };
 
   const previewBackend = useAppStore((s) => s.previewBackend);
@@ -503,10 +520,10 @@ export const Viewport: React.FC = () => {
                 ? "bg-indigo-600 text-white"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
             }`}
-            title="По размеру окна"
+            title={t.viewport.zoomFitTitle}
           >
             <Maximize2 className="w-3.5 h-3.5" />
-            Fit
+            {t.viewport.zoomFit}
           </button>
           <button
             type="button"
@@ -527,9 +544,9 @@ export const Viewport: React.FC = () => {
                 ? "bg-indigo-600 text-white"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800"
             }`}
-            title="Честные 1:1 физические пиксели Retina (devicePixelRatio)"
+            title={t.viewport.zoom100Title}
           >
-            100% (1:1 Retina)
+            {t.viewport.zoom100}
           </button>
           <button
             type="button"
@@ -547,7 +564,7 @@ export const Viewport: React.FC = () => {
             type="button"
             onClick={() => setPresetZoom(Math.max(0.1, zoom / 1.25))}
             className="p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded"
-            title="Уменьшить"
+            title={t.viewport.zoomOut}
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
@@ -558,7 +575,7 @@ export const Viewport: React.FC = () => {
             type="button"
             onClick={() => setPresetZoom(Math.min(16, zoom * 1.25))}
             className="p-1 text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 rounded"
-            title="Увеличить"
+            title={t.viewport.zoomIn}
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
@@ -572,10 +589,10 @@ export const Viewport: React.FC = () => {
               disabled={previewLoading}
               onClick={handleRoiPreview}
               className="px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-600/20 text-indigo-300 border border-indigo-500/40 hover:bg-indigo-600/30 disabled:opacity-50 transition-colors flex items-center gap-1.5"
-              title="Быстро просчитать только видимый фрагмент"
+              title={t.viewport.roiTitle}
             >
               <Crop className="w-3.5 h-3.5" />
-              Быстрый тест фрагмента (ROI)
+              {t.viewport.roiButton}
             </button>
             <button
               type="button"
@@ -584,7 +601,7 @@ export const Viewport: React.FC = () => {
               className="px-2.5 py-1 rounded-md text-xs font-medium bg-zinc-800 text-zinc-200 border border-zinc-700 hover:bg-zinc-700 disabled:opacity-50 transition-colors flex items-center gap-1.5"
             >
               <Sparkles className="w-3.5 h-3.5 text-amber-400" />
-              Обработать всё фото
+              {t.viewport.fullPhotoButton}
             </button>
           </div>
         )}
@@ -633,19 +650,17 @@ export const Viewport: React.FC = () => {
               <ImagePlus className="w-8 h-8 text-indigo-400" />
             </div>
             <h2 className="text-base font-semibold text-zinc-100 mb-1">
-              Перетащите изображения или папку
+              {t.viewport.emptyTitle}
             </h2>
             <p className="text-xs text-zinc-400 max-w-sm mb-5">
-              Поддерживаются PNG, JPEG, WebP, TIFF, BMP и HEIC (macOS).
-              Сравнивайте «До / После» в реальном времени с честным 1:1 Retina
-              зумом.
+              {t.viewport.emptySubtitle}
             </p>
             <button
               type="button"
               onClick={() => void handleOpenPicker()}
               className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium transition-colors shadow-sm"
             >
-              Выбрать файлы
+              {t.viewport.selectFiles}
             </button>
           </div>
         )}
@@ -659,7 +674,7 @@ export const Viewport: React.FC = () => {
             />
             <button
               type="button"
-              aria-label="Перетащить шторку До / После"
+              aria-label={t.viewport.splitAria}
               onPointerDown={(e) => {
                 e.stopPropagation();
                 setDraggingSplit(true);
@@ -671,10 +686,10 @@ export const Viewport: React.FC = () => {
             </button>
 
             <div className="absolute top-3 left-3 px-2.5 py-1 rounded-md bg-zinc-950/75 backdrop-blur-sm border border-zinc-800/80 text-[11px] font-medium text-zinc-200 pointer-events-none z-10">
-              До • {previewOrig?.width ?? selectedItem.srcWidth}×{previewOrig?.height ?? selectedItem.srcHeight}
+              {t.viewport.before} • {previewOrig?.width ?? selectedItem.srcWidth}×{previewOrig?.height ?? selectedItem.srcHeight}
             </div>
             <div className="absolute top-3 right-3 px-2.5 py-1 rounded-md bg-zinc-950/75 backdrop-blur-sm border border-indigo-500/40 text-[11px] font-medium text-indigo-200 pointer-events-none z-10">
-              После • {previewOut?.width ?? selectedItem.dstWidth}×{previewOut?.height ?? selectedItem.dstHeight}
+              {t.viewport.after} • {previewOut?.width ?? selectedItem.dstWidth}×{previewOut?.height ?? selectedItem.dstHeight}
             </div>
           </>
         )}
@@ -683,14 +698,18 @@ export const Viewport: React.FC = () => {
         {selectedItem && spaceHeld && (
           <div className="absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-full bg-amber-500/90 text-zinc-950 text-xs font-semibold flex items-center gap-1.5 shadow-lg z-20 pointer-events-none">
             <Eye className="w-3.5 h-3.5" />
-            Оригинал (До) — отпустите Пробел
+            {t.viewport.spaceHeld}
           </div>
         )}
 
         {/* Spacebar Hint at bottom */}
         {selectedItem && !spaceHeld && (
           <div className="absolute bottom-3 left-3 px-2.5 py-1 rounded-md bg-zinc-950/65 backdrop-blur-sm border border-zinc-800/70 text-[11px] text-zinc-400 pointer-events-none z-10">
-            Удерживайте <kbd className="px-1 py-0.5 rounded bg-zinc-800 text-zinc-200 font-mono text-[10px]">Space</kbd> для просмотра «До» • Колесо / Pinch для зума
+            {t.viewport.hintBeforeSpace}{" "}
+            <kbd className="px-1 py-0.5 rounded bg-zinc-800 text-zinc-200 font-mono text-[10px]">
+              Space
+            </kbd>{" "}
+            {t.viewport.hintAfterSpace}
           </div>
         )}
 
@@ -705,7 +724,7 @@ export const Viewport: React.FC = () => {
             previewProgress?.elapsedMs ?? 0,
           );
           const etaMs = previewProgress?.etaMs ?? null;
-          const stageMsg = previewProgress?.message || "Обработка превью…";
+          const stageMsg = previewProgress?.message || t.viewport.previewFallbackMsg;
           return (
             <div className="absolute bottom-3 right-3 px-3.5 py-2.5 rounded-xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700/90 text-xs text-zinc-200 shadow-2xl z-20 min-w-[230px] space-y-1.5">
               <div className="flex items-center justify-between gap-2">
@@ -723,10 +742,10 @@ export const Viewport: React.FC = () => {
                     type="button"
                     onClick={() => void cancelActivePreview()}
                     className="px-1.5 py-0.5 rounded bg-red-500/20 hover:bg-red-500/35 border border-red-500/40 text-red-200 text-[10px] font-medium flex items-center gap-0.5 transition-colors"
-                    title="Отменить текущий расчёт"
+                    title={t.viewport.cancelTitle}
                   >
                     <X className="w-3 h-3" />
-                    Отменить
+                    {t.viewport.cancel}
                   </button>
                 </div>
               </div>
@@ -739,11 +758,11 @@ export const Viewport: React.FC = () => {
               </div>
 
               <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 tabular-nums">
-                <span>Прошло: {formatDurationShort(elapsed)}</span>
+                <span>{t.viewport.elapsed(formatDurationShort(elapsed))}</span>
                 <span>
                   {etaMs !== null && etaMs > 0
-                    ? `~${formatDurationShort(etaMs)} осталось`
-                    : "оценка времени…"}
+                    ? t.viewport.etaRemaining(formatDurationShort(etaMs))
+                    : t.viewport.etaEstimating}
                 </span>
               </div>
             </div>

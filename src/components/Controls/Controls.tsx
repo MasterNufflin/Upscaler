@@ -13,6 +13,12 @@ import {
   Zap,
 } from "lucide-react";
 import { useAppStore } from "../../stores/useAppStore";
+import {
+  localizeModel,
+  localizePreset,
+  TRANSLATIONS,
+  type Language,
+} from "../../i18n/translations";
 import type {
   ColorFixMode,
   DenoiseMode,
@@ -23,28 +29,21 @@ import type {
   SharpenMode,
 } from "../../types/pipeline";
 
-const MATH_ALGORITHMS: {
-  id: MathAlgorithm;
-  name: string;
-  hint: string;
-}[] = [
-  { id: "lanczos4", name: "Lanczos4", hint: "Фото-стандарт 8×8 + Anti-Ringing" },
-  {
-    id: "iterativeLanczos",
-    name: "Iterative Lanczos",
-    hint: "Каскад ≤1.45x без лесенок на диагоналях",
-  },
-  { id: "fsr1", name: "AMD FSR 1.0 (EASU)", hint: "Адаптивный градиент вдоль краёв" },
-  { id: "superXbr", name: "Super-xBR", hint: "Текст, UI, вектор и чёткие линии" },
-  { id: "bicubic", name: "Bicubic", hint: "Мягкая интерполяция для портретов" },
-  { id: "nearest", name: "Nearest", hint: "Пиксель-арт и ретро без размытия" },
+const MATH_ALGORITHM_IDS: MathAlgorithm[] = [
+  "lanczos4",
+  "iterativeLanczos",
+  "fsr1",
+  "superXbr",
+  "bicubic",
+  "nearest",
 ];
 
-function formatSizeMb(bytes: number): string {
+function formatSizeMb(bytes: number, lang: Language): string {
+  const u = TRANSLATIONS[lang].units;
   if (bytes >= 1_000_000_000) {
-    return `${(bytes / 1_000_000_000).toFixed(1)} ГБ`;
+    return `${(bytes / 1_000_000_000).toFixed(1)} ${u.gb}`;
   }
-  return `${Math.max(1, Math.round(bytes / 1_000_000))} МБ`;
+  return `${Math.max(1, Math.round(bytes / 1_000_000))} ${u.mb}`;
 }
 
 function isModelReady(model: ModelDescriptor | undefined): boolean {
@@ -106,6 +105,8 @@ export const Controls: React.FC = () => {
   const requestPreview = useAppStore((s) => s.requestPreview);
   const startModelDownload = useAppStore((s) => s.startModelDownload);
   const setModelManagerOpen = useAppStore((s) => s.setModelManagerOpen);
+  const language = useAppStore((s) => s.language);
+  const t = TRANSLATIONS[language];
 
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetName, setPresetName] = useState("");
@@ -248,7 +249,7 @@ export const Controls: React.FC = () => {
             }`}
           >
             <Zap className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Быстрый</span>
+            <span className="truncate">{t.controls.tabs.math}</span>
           </button>
           <button
             type="button"
@@ -260,7 +261,7 @@ export const Controls: React.FC = () => {
             }`}
           >
             <Brain className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">ИИ</span>
+            <span className="truncate">{t.controls.tabs.aiOnnx}</span>
           </button>
           <button
             type="button"
@@ -272,7 +273,7 @@ export const Controls: React.FC = () => {
             }`}
           >
             <Sparkles className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Pro</span>
+            <span className="truncate">{t.controls.tabs.diffusion}</span>
           </button>
           <button
             type="button"
@@ -284,7 +285,7 @@ export const Controls: React.FC = () => {
             }`}
           >
             <Bookmark className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">Пресеты</span>
+            <span className="truncate">{t.controls.tabs.presets}</span>
             {activePresetId && !showPresetsTab && (
               <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0" />
             )}
@@ -299,10 +300,10 @@ export const Controls: React.FC = () => {
             <div className="flex items-center justify-between">
               <div>
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
-                  Готовые и свои пресеты
+                  {t.controls.presets.title}
                 </h3>
                 <p className="text-[10px] text-zinc-500 mt-0.5">
-                  Применяет алгоритм, очистку и резкость (масштаб сохраняется)
+                  {t.controls.presets.subtitle}
                 </p>
               </div>
             </div>
@@ -313,7 +314,7 @@ export const Controls: React.FC = () => {
               className="w-full py-2 px-3 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 border border-indigo-500/40 text-indigo-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
             >
               <BookmarkPlus className="w-3.5 h-3.5" />
-              Сохранить текущие настройки как пресет
+              {t.controls.presets.saveCurrent}
             </button>
 
             {savingPreset && (
@@ -321,7 +322,7 @@ export const Controls: React.FC = () => {
                 <input
                   type="text"
                   autoFocus
-                  placeholder="Название пресета…"
+                  placeholder={t.controls.presets.namePlaceholder}
                   value={presetName}
                   onChange={(e) => setPresetName(e.target.value)}
                   className="flex-1 px-2.5 py-1.5 rounded-md bg-zinc-950 border border-zinc-700 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
@@ -338,12 +339,13 @@ export const Controls: React.FC = () => {
             <div className="space-y-2">
               {allPresets.map((preset) => {
                 const active = activePresetId === preset.id;
+                const loc = localizePreset(preset, language);
                 const tierLabel =
                   preset.config.tier === "math"
-                    ? "Быстрый"
+                    ? t.controls.tabs.math
                     : preset.config.tier === "aiOnnx"
-                      ? "ИИ"
-                      : "Pro";
+                      ? t.controls.tabs.aiOnnx
+                      : t.controls.tabs.diffusion;
                 return (
                   <div
                     key={preset.id}
@@ -381,14 +383,14 @@ export const Controls: React.FC = () => {
                     <div className="min-w-0 space-y-1">
                       <div className="flex items-center gap-1.5">
                         <span className="text-xs font-semibold text-zinc-100 truncate">
-                          {preset.name}
+                          {loc.name}
                         </span>
                         <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9px] font-medium text-zinc-400 shrink-0">
                           {tierLabel}
                         </span>
                       </div>
                       <div className="text-[11px] text-zinc-400 leading-snug">
-                        {preset.description}
+                        {loc.description}
                       </div>
                     </div>
                     {!preset.builtIn && (
@@ -399,7 +401,7 @@ export const Controls: React.FC = () => {
                           deleteCustomPreset(preset.id);
                         }}
                         className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition-opacity shrink-0"
-                        title="Удалить пресет"
+                        title={t.controls.presets.deleteTitle}
                       >
                         <Trash2 className="w-3.5 h-3.5" />
                       </button>
@@ -415,7 +417,7 @@ export const Controls: React.FC = () => {
         <section className="space-y-2">
           <div className="flex items-center justify-between">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Масштаб
+              {t.controls.scale.title}
             </h3>
             {selectedItem && (
               <span className="text-[10px] font-mono text-indigo-300 tabular-nums">
@@ -452,7 +454,7 @@ export const Controls: React.FC = () => {
                   : "bg-zinc-950/60 border-zinc-800 text-zinc-400 hover:text-zinc-100 hover:border-zinc-700"
               }`}
             >
-              Свой
+              {t.controls.scale.custom}
             </button>
           </div>
 
@@ -460,7 +462,7 @@ export const Controls: React.FC = () => {
             <div className="flex items-center gap-1.5 pt-1">
               <div className="flex-1">
                 <label className="block text-[10px] text-zinc-500 mb-0.5">
-                  Ширина (px)
+                  {t.controls.scale.widthLabel}
                 </label>
                 <input
                   type="number"
@@ -488,7 +490,7 @@ export const Controls: React.FC = () => {
                     ? "bg-indigo-600/20 border-indigo-500/50 text-indigo-300"
                     : "bg-zinc-950 border-zinc-800 text-zinc-500 hover:text-zinc-200"
                 }`}
-                title="Сохранять пропорции"
+                title={t.controls.scale.lockAspectTitle}
               >
                 {config.scale.lockAspect ? (
                   <Lock className="w-3.5 h-3.5" />
@@ -499,7 +501,7 @@ export const Controls: React.FC = () => {
 
               <div className="flex-1">
                 <label className="block text-[10px] text-zinc-500 mb-0.5">
-                  Высота (px)
+                  {t.controls.scale.heightLabel}
                 </label>
                 <input
                   type="number"
@@ -517,15 +519,15 @@ export const Controls: React.FC = () => {
         {/* 2. Pre-Denoise */}
         <section className="space-y-2.5 border-t border-zinc-800/70 pt-3">
           <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-            Очистка до апскейла (De-JPEG)
+            {t.controls.preDenoise.title}
           </h3>
 
           <div className="grid grid-cols-3 gap-1 bg-zinc-950/70 p-0.5 rounded-lg border border-zinc-800">
             {(
               [
-                { id: "off", label: "Выкл" },
-                { id: "bilateral", label: "Bilateral" },
-                { id: "nonLocalMeans", label: "GPU NLM" },
+                { id: "off", label: t.controls.preDenoise.off },
+                { id: "bilateral", label: t.controls.preDenoise.bilateral },
+                { id: "nonLocalMeans", label: t.controls.preDenoise.nlm },
               ] as { id: DenoiseMode; label: string }[]
             ).map((opt) => (
               <button
@@ -549,7 +551,7 @@ export const Controls: React.FC = () => {
 
           {config.preDenoise.mode !== "off" && (
             <SliderRow
-              label="Сила шумодава"
+              label={t.controls.preDenoise.strength}
               valueLabel={`${Math.round(config.preDenoise.strength * 100)}%`}
               min={0.05}
               max={1.0}
@@ -569,17 +571,18 @@ export const Controls: React.FC = () => {
           {config.tier === "math" && (
             <>
               <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Алгоритм (wgpu Metal / DX12)
+                {t.controls.math.title}
               </h3>
               <div className="space-y-1.5">
-                {MATH_ALGORITHMS.map((alg) => {
-                  const active = config.math.algorithm === alg.id;
+                {MATH_ALGORITHM_IDS.map((algId) => {
+                  const alg = t.controls.math.algorithms[algId];
+                  const active = config.math.algorithm === algId;
                   return (
                     <button
-                      key={alg.id}
+                      key={algId}
                       type="button"
                       onClick={() =>
-                        setConfig({ math: { ...config.math, algorithm: alg.id } })
+                        setConfig({ math: { ...config.math, algorithm: algId } })
                       }
                       className={`w-full px-2.5 py-2 rounded-lg border text-left transition-colors ${
                         active
@@ -600,7 +603,7 @@ export const Controls: React.FC = () => {
                 config.math.algorithm === "iterativeLanczos") && (
                 <label className="flex items-center justify-between pt-1 cursor-pointer">
                   <span className="text-xs text-zinc-300">
-                    Anti-Ringing (убрать ореолы)
+                    {t.controls.math.antiRinging}
                   </span>
                   <input
                     type="checkbox"
@@ -617,7 +620,7 @@ export const Controls: React.FC = () => {
 
               {config.math.algorithm === "fsr1" && (
                 <SliderRow
-                  label="FSR EASU чёткость"
+                  label={t.controls.math.fsrSharpness}
                   valueLabel={`${Math.round(config.math.fsrSharpness * 100)}%`}
                   min={0}
                   max={1}
@@ -635,14 +638,14 @@ export const Controls: React.FC = () => {
             <>
               <div className="flex items-center justify-between">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  ИИ-Модель (ONNX FP16)
+                  {t.controls.ai.title}
                 </h3>
                 <button
                   type="button"
                   onClick={() => setModelManagerOpen(true)}
                   className="text-[11px] text-indigo-400 hover:text-indigo-300"
                 >
-                  Все модели
+                  {t.controls.ai.allModels}
                 </button>
               </div>
 
@@ -650,6 +653,7 @@ export const Controls: React.FC = () => {
                 {onnxModels.map((model) => {
                   const active = config.aiOnnx.modelId === model.id;
                   const ready = isModelReady(model);
+                  const locModel = localizeModel(model, language);
                   const downloading = model.status.state === "downloading";
                   const pct =
                     model.status.state === "downloading" &&
@@ -693,7 +697,7 @@ export const Controls: React.FC = () => {
                         </span>
                         {ready ? (
                           <span className="text-[10px] px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 shrink-0">
-                            {model.bundled ? "В комплекте" : "Установлена"}
+                            {model.bundled ? t.controls.ai.bundled : t.controls.ai.installed}
                           </span>
                         ) : downloading ? (
                           <span className="text-[10px] font-mono text-indigo-300 flex items-center gap-1 shrink-0">
@@ -710,12 +714,12 @@ export const Controls: React.FC = () => {
                             className="px-2 py-0.5 rounded-md bg-indigo-600/20 border border-indigo-500/40 text-indigo-300 hover:bg-indigo-600/35 text-[10px] font-medium flex items-center gap-1 shrink-0"
                           >
                             <CloudDownload className="w-3 h-3" />
-                            Скачать • {formatSizeMb(model.sizeBytes)}
+                            {t.controls.ai.download} • {formatSizeMb(model.sizeBytes, language)}
                           </button>
                         )}
                       </div>
                       <p className="text-[10px] text-zinc-500 mt-0.5 line-clamp-2">
-                        {model.description}
+                        {locModel.description}
                       </p>
                     </div>
                   );
@@ -725,7 +729,7 @@ export const Controls: React.FC = () => {
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <div>
                   <label className="block text-[10px] text-zinc-500 mb-1">
-                    Размер тайла
+                    {t.controls.ai.tileSize}
                   </label>
                   <select
                     value={config.aiOnnx.tileSize}
@@ -739,9 +743,9 @@ export const Controls: React.FC = () => {
                     }
                     className="w-full px-2 py-1 rounded-md bg-zinc-950 border border-zinc-800 text-xs text-zinc-200 focus:outline-none focus:border-indigo-500"
                   >
-                    <option value={0}>Авто (256 px — быстрее всего на Mac)</option>
-                    <option value={256}>256 px (ANE / кэш компиляции)</option>
-                    <option value={512}>512 px (медленный первый запуск)</option>
+                    <option value={0}>{t.controls.ai.tileAuto}</option>
+                    <option value={256}>{t.controls.ai.tile256}</option>
+                    <option value={512}>{t.controls.ai.tile512}</option>
                   </select>
                 </div>
               </div>
@@ -752,14 +756,14 @@ export const Controls: React.FC = () => {
             <>
               <div className="flex items-center justify-between">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                  Режим реставрации (Pro)
+                  {t.controls.diffusion.title}
                 </h3>
                 <button
                   type="button"
                   onClick={() => setModelManagerOpen(true)}
                   className="text-[11px] text-indigo-400 hover:text-indigo-300"
                 >
-                  Модули
+                  {t.controls.diffusion.modules}
                 </button>
               </div>
 
@@ -774,10 +778,10 @@ export const Controls: React.FC = () => {
                   }`}
                 >
                   <div className="text-xs font-semibold text-zinc-100">
-                    SeedVR2 3B
+                    {t.controls.diffusion.seedVr2Title}
                   </div>
                   <div className="text-[10px] text-zinc-400">
-                    Честное фото и лица
+                    {t.controls.diffusion.seedVr2Hint}
                   </div>
                 </button>
                 <button
@@ -790,10 +794,10 @@ export const Controls: React.FC = () => {
                   }`}
                 >
                   <div className="text-xs font-semibold text-zinc-100">
-                    Z-Image-Turbo
+                    {t.controls.diffusion.zImageTitle}
                   </div>
                   <div className="text-[10px] text-zinc-400">
-                    Арт, пейзажи 4K+
+                    {t.controls.diffusion.zImageHint}
                   </div>
                 </button>
               </div>
@@ -802,7 +806,7 @@ export const Controls: React.FC = () => {
               {diffusionModel && !isModelReady(diffusionModel) && (
                 <div className="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 flex items-center justify-between gap-2">
                   <div className="text-[11px] text-amber-200 leading-tight">
-                    Модуль не установлен ({formatSizeMb(diffusionModel.sizeBytes)})
+                    {t.controls.diffusion.notInstalled} ({formatSizeMb(diffusionModel.sizeBytes, language)})
                   </div>
                   <button
                     type="button"
@@ -815,7 +819,7 @@ export const Controls: React.FC = () => {
                     ) : (
                       <CloudDownload className="w-3 h-3" />
                     )}
-                    Скачать
+                    {t.controls.diffusion.download}
                   </button>
                 </div>
               )}
@@ -823,7 +827,7 @@ export const Controls: React.FC = () => {
               {config.diffusion.mode === "seedVr2" ? (
                 <div className="space-y-3 pt-1">
                   <SliderRow
-                    label="Сила восстановления (Fidelity)"
+                    label={t.controls.diffusion.fidelity}
                     valueLabel={`${Math.round(config.diffusion.restorationFidelity * 100)}%`}
                     min={0.1}
                     max={1.0}
@@ -842,7 +846,7 @@ export const Controls: React.FC = () => {
               ) : (
                 <div className="space-y-3 pt-1">
                   <SliderRow
-                    label="Дорисовка деталей (Denoise)"
+                    label={t.controls.diffusion.denoise}
                     valueLabel={config.diffusion.denoise.toFixed(2)}
                     min={0.15}
                     max={0.35}
@@ -855,7 +859,7 @@ export const Controls: React.FC = () => {
                     }
                   />
                   <SliderRow
-                    label="Шаги диффузии (Steps)"
+                    label={t.controls.diffusion.steps}
                     valueLabel={`${config.diffusion.steps}`}
                     min={4}
                     max={8}
@@ -869,7 +873,7 @@ export const Controls: React.FC = () => {
                   />
                   <div>
                     <label className="block text-[11px] text-zinc-400 mb-1">
-                      Промпт (опционально)
+                      {t.controls.diffusion.promptLabel}
                     </label>
                     <input
                       type="text"
@@ -888,7 +892,7 @@ export const Controls: React.FC = () => {
                   </div>
                   <label className="flex items-center justify-between cursor-pointer">
                     <span className="text-xs text-zinc-300">
-                      Tiled VAE Decode (экономия RAM)
+                      {t.controls.diffusion.tiledVae}
                     </span>
                     <input
                       type="checkbox"
@@ -910,14 +914,14 @@ export const Controls: React.FC = () => {
               {/* Color Fix (shared by SeedVR2 & Z-Image-Turbo) */}
               <div className="space-y-1.5 pt-1">
                 <span className="text-[11px] text-zinc-400">
-                  Цветокоррекция (Color Fix)
+                  {t.controls.diffusion.colorFix}
                 </span>
                 <div className="grid grid-cols-3 gap-1 bg-zinc-950/70 p-0.5 rounded-lg border border-zinc-800">
                   {(
                     [
                       { id: "lab", label: "CIE LAB" },
                       { id: "wavelet", label: "Wavelet" },
-                      { id: "off", label: "Выкл" },
+                      { id: "off", label: t.controls.diffusion.colorFixOff },
                     ] as { id: ColorFixMode; label: string }[]
                   ).map((opt) => (
                     <button
@@ -946,18 +950,18 @@ export const Controls: React.FC = () => {
         {/* 5. Post-Process: Sharpen & CLAHE */}
         <section className="space-y-3 border-t border-zinc-800/70 pt-3 pb-2">
           <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-            Доводка после апскейла
+            {t.controls.post.title}
           </h3>
 
           {/* Sharpen */}
           <div className="space-y-2">
-            <span className="text-[11px] text-zinc-400">Контурная резкость</span>
+            <span className="text-[11px] text-zinc-400">{t.controls.post.sharpenLabel}</span>
             <div className="grid grid-cols-3 gap-1 bg-zinc-950/70 p-0.5 rounded-lg border border-zinc-800">
               {(
                 [
-                  { id: "off", label: "Выкл" },
-                  { id: "cas", label: "AMD CAS" },
-                  { id: "unsharpMask", label: "Unsharp" },
+                  { id: "off", label: t.controls.post.sharpenOff },
+                  { id: "cas", label: t.controls.post.sharpenCas },
+                  { id: "unsharpMask", label: t.controls.post.sharpenUsm },
                 ] as { id: SharpenMode; label: string }[]
               ).map((opt) => (
                 <button
@@ -982,7 +986,7 @@ export const Controls: React.FC = () => {
             {config.sharpen.mode !== "off" && (
               <div className="space-y-2 pt-1">
                 <SliderRow
-                  label="Сила резкости (Amount)"
+                  label={t.controls.post.sharpenAmount}
                   valueLabel={`${Math.round(config.sharpen.amount * 100)}%`}
                   min={0}
                   max={config.sharpen.mode === "cas" ? 1.0 : 2.0}
@@ -996,8 +1000,8 @@ export const Controls: React.FC = () => {
                 {config.sharpen.mode === "unsharpMask" && (
                   <>
                     <SliderRow
-                      label="Радиус (Radius)"
-                      valueLabel={`${config.sharpen.radius.toFixed(1)} px`}
+                      label={t.controls.post.sharpenRadius}
+                      valueLabel={`${config.sharpen.radius.toFixed(1)} ${t.units.px}`}
                       min={0.5}
                       max={3.0}
                       step={0.1}
@@ -1007,7 +1011,7 @@ export const Controls: React.FC = () => {
                       }
                     />
                     <SliderRow
-                      label="Порог зерна (Threshold)"
+                      label={t.controls.post.sharpenThreshold}
                       valueLabel={`${Math.round(config.sharpen.threshold * 100)}%`}
                       min={0}
                       max={0.25}
@@ -1029,7 +1033,7 @@ export const Controls: React.FC = () => {
           <div className="space-y-2 pt-1 border-t border-zinc-800/50">
             <label className="flex items-center justify-between cursor-pointer pt-1">
               <span className="text-xs font-medium text-zinc-200">
-                Микроконтраст CLAHE (CIE LAB)
+                {t.controls.post.claheLabel}
               </span>
               <input
                 type="checkbox"
@@ -1046,7 +1050,7 @@ export const Controls: React.FC = () => {
             {config.clahe.enabled && (
               <div className="space-y-2">
                 <SliderRow
-                  label="Лимит отсечения (Clip Limit)"
+                  label={t.controls.post.claheClip}
                   valueLabel={config.clahe.clipLimit.toFixed(1)}
                   min={1.0}
                   max={4.0}
@@ -1057,7 +1061,7 @@ export const Controls: React.FC = () => {
                   }
                 />
                 <SliderRow
-                  label="Интенсивность"
+                  label={t.controls.post.claheStrength}
                   valueLabel={`${Math.round(config.clahe.strength * 100)}%`}
                   min={0.1}
                   max={1.0}

@@ -17,6 +17,10 @@ Thumbs.db
 !.vscode/extensions.json
 .idea/
 
+# Python caches
+__pycache__/
+*.pyc
+
 # Large downloaded models & runtime caches (bundled 4x-UltraSharp kept out of git if >50MB, or tracked via script)
 src-tauri/resources/models/*.onnx
 src-tauri/resources/models/*.gguf

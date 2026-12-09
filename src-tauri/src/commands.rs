@@ -355,3 +355,14 @@ pub async fn download_model(
 pub fn delete_model(model_id: String, state: State<'_, AppState>) -> Result<(), UpscalerError> {
     state.delete_model(&model_id)
 }
+
+/// 14. Synchronize native application menu bar with the active UI language (`"en"` | `"ru"`).
+#[tauri::command]
+pub fn set_language(lang: String, app: AppHandle) -> Result<(), UpscalerError> {
+    let norm = crate::menu::normalize_language(&lang);
+    let menu = crate::menu::build_app_menu(&app, norm)
+        .map_err(|e| UpscalerError::Other(format!("Failed to build app menu: {e}")))?;
+    app.set_menu(menu)
+        .map_err(|e| UpscalerError::Other(format!("Failed to update app menu: {e}")))?;
+    Ok(())
+}

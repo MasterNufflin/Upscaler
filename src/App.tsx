@@ -6,11 +6,14 @@ import { Controls } from "./components/Controls/Controls";
 import { ExportBar } from "./components/ExportBar/ExportBar";
 import { ModelManager } from "./components/ModelManager/ModelManager";
 import { useAppStore } from "./stores/useAppStore";
+import { TRANSLATIONS } from "./i18n/translations";
 
 export function App() {
   const bootstrap = useAppStore((s) => s.bootstrap);
   const toast = useAppStore((s) => s.toast);
   const clearToast = useAppStore((s) => s.clearToast);
+  const language = useAppStore((s) => s.language);
+  const t = TRANSLATIONS[language];
 
   useEffect(() => {
     let cleanup: (() => void) | undefined;
@@ -64,7 +67,7 @@ export function App() {
             type="button"
             onClick={clearToast}
             className="ml-1 p-0.5 rounded hover:bg-white/10 transition-colors"
-            aria-label="Закрыть уведомление"
+            aria-label={t.app.closeToastAria}
           >
             <X className="w-3.5 h-3.5" />
           </button>

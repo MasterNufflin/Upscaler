@@ -573,6 +573,11 @@ export async function deleteModel(modelId: string): Promise<void> {
   await invoke("delete_model", { modelId });
 }
 
+export async function setNativeLanguage(lang: "en" | "ru"): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke("set_language", { lang });
+}
+
 // ---------------------------------------------------------------------------
 // Tauri Event Listeners
 // ---------------------------------------------------------------------------
@@ -595,6 +600,28 @@ export async function listenModelDownloadEvents(
     return () => {};
   }
   return listen<ModelDownloadEvent>("upscaler:model-download", (ev) => {
+    handler(ev.payload);
+  });
+}
+
+export async function listenLanguageChanged(
+  handler: (lang: "en" | "ru") => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string>("upscaler:language-changed", (ev) => {
+    handler(ev.payload === "ru" ? "ru" : "en");
+  });
+}
+
+export async function listenMenuActions(
+  handler: (action: string) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen<string>("upscaler:menu-action", (ev) => {
     handler(ev.payload);
   });
 }

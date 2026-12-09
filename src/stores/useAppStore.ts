@@ -11,13 +11,23 @@ import {
   getPresets,
   isTauriRuntime,
   listModels,
+  listenLanguageChanged,
+  listenMenuActions,
   listenModelDownloadEvents,
   listenProgressEvents,
   removeQueueItem,
   prepareOriginal,
   renderPreview,
+  setNativeLanguage,
   type ModelDownloadEvent,
 } from "../lib/ipc";
+import {
+  loadInitialLanguage,
+  localizeProgressMessage,
+  saveLanguage,
+  TRANSLATIONS,
+  type Language,
+} from "../i18n/translations";
 import {
   DEFAULT_EXPORT_CONFIG,
   DEFAULT_PIPELINE_CONFIG,
@@ -136,7 +146,11 @@ interface AppState {
   // Toast notification
   toast: ToastNotice | null;
 
+  // Localization
+  language: Language;
+
   // Basic setters
+  setLanguage: (lang: Language, syncNative?: boolean) => void;
   setConfig: (patch: Partial<PipelineConfig>) => void;
   replaceConfig: (config: PipelineConfig, presetId?: string | null) => void;
   setExportConfig: (patch: Partial<ExportConfig>) => void;
@@ -195,6 +209,18 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   downloadProgress: {},
   toast: null,
+  language: loadInitialLanguage(),
+
+  setLanguage: (lang, syncNative = true) => {
+    saveLanguage(lang);
+    set({ language: lang });
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = lang;
+    }
+    if (syncNative) {
+      void setNativeLanguage(lang).catch(() => {});
+    }
+  },
 
   setConfig: (patch) =>
     set((s) => {
@@ -293,20 +319,21 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   clearToast: () => set({ toast: null }),
 
-  saveCustomPreset: (name, description = "Пользовательский пресет") => {
+  saveCustomPreset: (name, description) => {
     const trimmed = name.trim();
     if (!trimmed) return;
+    const t = TRANSLATIONS[get().language];
     const preset: Preset = {
       id: `custom-${Date.now()}`,
       name: trimmed,
-      description,
+      description: description ?? t.store.customPresetDefaultDesc,
       builtIn: false,
       config: structuredClone(get().config),
     };
     const next = [...get().customPresets, preset];
     saveCustomPresets(next);
     set({ customPresets: next, activePresetId: preset.id });
-    get().showToast("success", `Пресет «${trimmed}» сохранён`);
+    get().showToast("success", t.store.presetSaved(trimmed));
   },
 
   deleteCustomPreset: (presetId) => {
@@ -319,6 +346,12 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   bootstrap: async () => {
+    const initialLang = get().language;
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = initialLang;
+    }
+    void setNativeLanguage(initialLang).catch(() => {});
+
     const [presets, hardware, models] = await Promise.all([
       getPresets().catch(() => []),
       getHardwareInfo().catch(() => null),
@@ -346,7 +379,7 @@ export const useAppStore = create<AppState>((set, get) => ({
               progress: ev.progress,
               elapsedMs: ev.elapsedMs,
               etaMs: ev.etaMs ?? null,
-              message: ev.message ?? "Обработка…",
+              message: localizeProgressMessage(ev.message, s.language),
             },
           };
         });
@@ -354,6 +387,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       set((s) => {
+        const t = TRANSLATIONS[s.language];
         const nextQueue = s.queue.map((item) =>
           item.id === ev.itemId
             ? {
@@ -363,7 +397,7 @@ export const useAppStore = create<AppState>((set, get) => ({
                 elapsedMs: ev.elapsedMs,
                 error:
                   ev.stage.kind === "failed"
-                    ? (ev.message ?? "Ошибка обработки")
+                    ? (ev.message ?? t.store.processingFailed)
                     : item.error,
               }
             : item,
@@ -434,9 +468,25 @@ export const useAppStore = create<AppState>((set, get) => ({
       },
     );
 
+    const unlistenLanguage = await listenLanguageChanged((lang) => {
+      get().setLanguage(lang, false);
+    });
+
+    const unlistenMenu = await listenMenuActions((action) => {
+      if (action === "model-manager") {
+        get().setModelManagerOpen(true);
+        return;
+      }
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("upscaler:menu-action", { detail: action }));
+      }
+    });
+
     return () => {
       unlistenProgress();
       unlistenDownload();
+      unlistenLanguage();
+      unlistenMenu();
     };
   },
 
@@ -455,7 +505,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     } catch (err) {
       get().showToast(
         "error",
-        `Не удалось обновить список моделей: ${String(err)}`,
+        TRANSLATIONS[get().language].store.refreshModelsFailed(String(err)),
       );
     }
   },
@@ -475,7 +525,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         else void get().showOriginalOnly(added[0].id);
       }
     } catch (err) {
-      get().showToast("error", `Ошибка добавления файлов: ${String(err)}`);
+      get().showToast("error", TRANSLATIONS[get().language].store.addFilesFailed(String(err)));
     }
   },
 
@@ -524,7 +574,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   requestPreview: async (roi = null) => {
-    const { selectedItemId, config } = get();
+    const { selectedItemId, config, language } = get();
     if (!selectedItemId) return;
 
     const seq = ++previewRequestSeq;
@@ -534,7 +584,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         progress: 0,
         elapsedMs: 0,
         etaMs: null,
-        message: "Подготовка…",
+        message: TRANSLATIONS[language].store.preparing,
       },
       previewError: null,
     });
@@ -581,7 +631,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           previewProgress: null,
           previewError: null,
         });
-        get().showToast("info", "Обработка отменена");
+        get().showToast("info", TRANSLATIONS[get().language].store.processingCancelled);
         return;
       }
       set({
@@ -604,7 +654,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       previewProgress: null,
       previewError: null,
     });
-    get().showToast("info", "Отмена обработки…");
+    get().showToast("info", TRANSLATIONS[get().language].store.cancellingProcessing);
   },
 
   startModelDownload: async (modelId) => {
@@ -634,9 +684,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       } else {
         await get().refreshModels();
       }
-      get().showToast("success", "Модель успешно установлена");
+      get().showToast("success", TRANSLATIONS[get().language].store.modelInstalled);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const t = TRANSLATIONS[get().language];
       if (msg.toLowerCase().includes("cancel")) {
         set((s) => ({
           models: s.models.map((m) =>
@@ -644,7 +695,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           ),
         }));
         void get().refreshModels();
-        get().showToast("info", "Загрузка отменена");
+        get().showToast("info", t.store.downloadCancelled);
         return;
       }
       set((s) => ({
@@ -654,11 +705,12 @@ export const useAppStore = create<AppState>((set, get) => ({
             : m,
         ),
       }));
-      get().showToast("error", `Ошибка загрузки модели: ${msg}`);
+      get().showToast("error", t.store.downloadError(msg));
     }
   },
 
   removeInstalledModel: async (modelId) => {
+    const t = TRANSLATIONS[get().language];
     try {
       await deleteModel(modelId);
       if (!isTauriRuntime()) {
@@ -670,13 +722,13 @@ export const useAppStore = create<AppState>((set, get) => ({
       } else {
         await get().refreshModels();
       }
-      get().showToast("info", "Модель удалена");
+      get().showToast("info", t.store.modelDeleted);
       const cfg = get().config;
       if (cfg.aiOnnx.modelId === modelId) {
         set({ config: { ...cfg, aiOnnx: { ...cfg.aiOnnx, modelId: "4x-ultrasharp-fp16" } } });
       }
     } catch (err) {
-      get().showToast("error", `Не удалось удалить модель: ${String(err)}`);
+      get().showToast("error", t.store.deleteModelFailed(String(err)));
     }
   },
 
@@ -703,9 +755,9 @@ export const useAppStore = create<AppState>((set, get) => ({
     try {
       await cancelJob(jobId);
       set({ exportBusy: false, activeJobId: null, batchProgress: null });
-      get().showToast("info", "Обработка отменена");
+      get().showToast("info", TRANSLATIONS[get().language].store.processingCancelled);
     } catch (err) {
-      get().showToast("error", `Не удалось отменить задачу: ${String(err)}`);
+      get().showToast("error", TRANSLATIONS[get().language].store.cancelJobFailed(String(err)));
     }
   },
 }));

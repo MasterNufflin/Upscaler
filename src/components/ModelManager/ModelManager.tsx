@@ -13,23 +13,32 @@ import {
   X,
 } from "lucide-react";
 import { useAppStore } from "../../stores/useAppStore";
+import {
+  localizeModel,
+  TRANSLATIONS,
+  type Language,
+} from "../../i18n/translations";
 import type { ModelDescriptor } from "../../types/pipeline";
 
-function formatBytes(bytes: number): string {
-  if (bytes <= 0) return "0 МБ";
+function formatBytes(bytes: number, lang: Language): string {
+  const u = TRANSLATIONS[lang].units;
+  if (bytes <= 0) return `0 ${u.mb}`;
   if (bytes >= 1_000_000_000) {
-    return `${(bytes / 1_000_000_000).toFixed(2)} ГБ`;
+    return `${(bytes / 1_000_000_000).toFixed(2)} ${u.gb}`;
   }
-  return `${Math.max(1, Math.round(bytes / 1_000_000))} МБ`;
+  return `${Math.max(1, Math.round(bytes / 1_000_000))} ${u.mb}`;
 }
 
 interface ModelRowProps {
   model: ModelDescriptor;
+  lang: Language;
   onDownload: (id: string) => void;
   onDelete: (id: string) => void;
 }
 
-const ModelRow: React.FC<ModelRowProps> = ({ model, onDownload, onDelete }) => {
+const ModelRow: React.FC<ModelRowProps> = ({ model, lang, onDownload, onDelete }) => {
+  const t = TRANSLATIONS[lang].modelManager;
+  const loc = localizeModel(model, lang);
   const { status } = model;
   const isDownloading = status.state === "downloading";
   const pct =
@@ -47,14 +56,14 @@ const ModelRow: React.FC<ModelRowProps> = ({ model, onDownload, onDelete }) => {
           <div className="flex items-center gap-2 flex-wrap">
             <h4 className="text-xs font-semibold text-zinc-100">{model.name}</h4>
             <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-300">
-              {formatBytes(model.sizeBytes)}
+              {formatBytes(model.sizeBytes, lang)}
             </span>
             <span className="px-1.5 py-0.5 rounded text-[10px] bg-indigo-500/15 text-indigo-300 border border-indigo-500/25">
-              {model.compatibilityBadge}
+              {loc.compatibilityBadge}
             </span>
           </div>
           <p className="text-[11px] text-zinc-400 mt-1 leading-relaxed">
-            {model.description}
+            {loc.description}
           </p>
         </div>
 
@@ -63,7 +72,7 @@ const ModelRow: React.FC<ModelRowProps> = ({ model, onDownload, onDelete }) => {
           {status.state === "bundled" && (
             <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-medium">
               <PackageCheck className="w-3.5 h-3.5" />
-              В комплекте
+              {t.bundled}
             </span>
           )}
 
@@ -71,13 +80,13 @@ const ModelRow: React.FC<ModelRowProps> = ({ model, onDownload, onDelete }) => {
             <>
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 text-[11px] font-medium">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                Установлена
+                {t.installed}
               </span>
               <button
                 type="button"
                 onClick={() => onDelete(model.id)}
                 className="p-1.5 rounded-lg bg-zinc-900 border border-zinc-800 text-zinc-400 hover:text-red-400 hover:border-red-500/40 transition-colors"
-                title="Удалить модель с диска"
+                title={t.deleteTitle}
               >
                 <Trash2 className="w-3.5 h-3.5" />
               </button>
@@ -91,7 +100,7 @@ const ModelRow: React.FC<ModelRowProps> = ({ model, onDownload, onDelete }) => {
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-semibold transition-colors"
             >
               <CloudDownload className="w-3.5 h-3.5" />
-              Скачать
+              {t.download}
             </button>
           )}
 
@@ -109,7 +118,7 @@ const ModelRow: React.FC<ModelRowProps> = ({ model, onDownload, onDelete }) => {
               className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-red-500/15 border border-red-500/40 text-red-300 hover:bg-red-500/25 text-[11px] font-medium transition-colors"
             >
               <AlertTriangle className="w-3.5 h-3.5" />
-              Повторить
+              {t.retry}
             </button>
           )}
         </div>
@@ -125,10 +134,10 @@ const ModelRow: React.FC<ModelRowProps> = ({ model, onDownload, onDelete }) => {
             />
           </div>
           <div className="flex items-center justify-between text-[10px] font-mono text-zinc-400 tabular-nums">
-            <span>Загрузка с поддержкой докачки (HTTP Range)…</span>
+            <span>{t.downloading}</span>
             <span>
-              {formatBytes(status.downloadedBytes)} /{" "}
-              {formatBytes(status.totalBytes)}
+              {formatBytes(status.downloadedBytes, lang)} /{" "}
+              {formatBytes(status.totalBytes, lang)}
             </span>
           </div>
         </div>
@@ -149,6 +158,8 @@ export const ModelManager: React.FC = () => {
   const refreshModels = useAppStore((s) => s.refreshModels);
   const startModelDownload = useAppStore((s) => s.startModelDownload);
   const removeInstalledModel = useAppStore((s) => s.removeInstalledModel);
+  const language = useAppStore((s) => s.language);
+  const t = TRANSLATIONS[language].modelManager;
 
   useEffect(() => {
     if (!open) return;
@@ -187,10 +198,10 @@ export const ModelManager: React.FC = () => {
             </div>
             <div>
               <h2 className="text-sm font-semibold text-zinc-100">
-                Менеджер моделей и модулей
+                {t.title}
               </h2>
               <p className="text-[11px] text-zinc-400">
-                Докачка в 1 клик с проверкой SHA-256 и контролем бюджета памяти
+                {t.subtitle}
               </p>
             </div>
           </div>
@@ -200,7 +211,7 @@ export const ModelManager: React.FC = () => {
               type="button"
               onClick={() => void refreshModels()}
               className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors"
-              title="Обновить список"
+              title={t.refreshTitle}
             >
               <RefreshCw className="w-4 h-4" />
             </button>
@@ -208,7 +219,7 @@ export const ModelManager: React.FC = () => {
               type="button"
               onClick={() => setOpen(false)}
               className="p-1.5 rounded-lg text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800 transition-colors"
-              title="Закрыть"
+              title={t.closeTitle}
             >
               <X className="w-4 h-4" />
             </button>
@@ -228,8 +239,10 @@ export const ModelManager: React.FC = () => {
             <div className="flex items-center gap-1.5 font-mono">
               <HardDrive className="w-3.5 h-3.5 text-indigo-400" />
               <span>
-                {hardware.totalRamGb.toFixed(0)} ГБ RAM (лимит{" "}
-                {hardware.safeMemoryBudgetGb.toFixed(1)} ГБ)
+                {t.ramLimit(
+                  hardware.totalRamGb.toFixed(0),
+                  hardware.safeMemoryBudgetGb.toFixed(1),
+                )}
               </span>
             </div>
           </div>
@@ -240,13 +253,14 @@ export const ModelManager: React.FC = () => {
           {/* Level 2 ONNX */}
           <section className="space-y-2.5">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Уровень 2 — Классический ИИ (ONNX FP16)
+              {t.tierOnnx}
             </h3>
             <div className="space-y-2">
               {grouped.onnx.map((m) => (
                 <ModelRow
                   key={m.id}
                   model={m}
+                  lang={language}
                   onDownload={(id) => void startModelDownload(id)}
                   onDelete={(id) => void removeInstalledModel(id)}
                 />
@@ -257,13 +271,14 @@ export const ModelManager: React.FC = () => {
           {/* Level 3 Diffusion */}
           <section className="space-y-2.5">
             <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Уровень 3 — Глубокая диффузионная реставрация (Pro)
+              {t.tierDiffusion}
             </h3>
             <div className="space-y-2">
               {grouped.diffusion.map((m) => (
                 <ModelRow
                   key={m.id}
                   model={m}
+                  lang={language}
                   onDownload={(id) => void startModelDownload(id)}
                   onDelete={(id) => void removeInstalledModel(id)}
                 />
@@ -275,13 +290,14 @@ export const ModelManager: React.FC = () => {
           {grouped.runtime.length > 0 && (
             <section className="space-y-2.5">
               <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                Расширения ускорения (Runtime Extensions)
+                {t.tierRuntime}
               </h3>
               <div className="space-y-2">
                 {grouped.runtime.map((m) => (
                   <ModelRow
                     key={m.id}
                     model={m}
+                    lang={language}
                     onDownload={(id) => void startModelDownload(id)}
                     onDelete={(id) => void removeInstalledModel(id)}
                   />
