@@ -75,6 +75,7 @@ pub struct OnnxSessionHandle {
     pub io_info: ModelIoInfo,
     pub active_ep: ExecutionProviderKind,
     pub estimated_ram_bytes: u64,
+    eco_mode: bool,
 }
 
 impl OnnxSessionHandle {
@@ -115,6 +116,7 @@ impl OnnxSessionHandle {
             io_info,
             active_ep,
             estimated_ram_bytes,
+            eco_mode,
         })
     }
 
@@ -153,12 +155,42 @@ impl OnnxSessionHandle {
             io_info,
             active_ep,
             estimated_ram_bytes,
+            eco_mode,
         })
     }
 
     /// Run inference on a single opaque RGB tile (`RGBA8` with alpha ignored/255).
     /// Returns the upscaled RGB tile and the observed spatial scale factor.
+    ///
+    /// If a hardware EP (e.g. CoreML / DirectML) succeeds at session load time but fails at
+    /// runtime (for instance CoreML rejecting a dynamic 0-element intermediate tensor), this
+    /// automatically reloads the session on CPU and retries transparently.
     pub fn infer_tile(&mut self, tile_rgb: &ImageFrame) -> Result<(ImageFrame, u32)> {
+        match self.infer_tile_once(tile_rgb) {
+            Ok(res) => Ok(res),
+            Err(err) if self.active_ep != ExecutionProviderKind::Cpu => {
+                if let Some(ref path) = self.model_path.clone() {
+                    tracing::warn!(
+                        "ONNX hardware EP {} failed at runtime for '{}': {}. Reloading on CPU fallback...",
+                        self.active_ep.display_name(),
+                        self.model_id,
+                        err
+                    );
+                    let cpu_session = build_cpu_only_session(&self.model_id, self.eco_mode, |mut b| {
+                        b.commit_from_file(path)
+                    })?;
+                    self.session = cpu_session;
+                    self.active_ep = ExecutionProviderKind::Cpu;
+                    self.infer_tile_once(tile_rgb)
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn infer_tile_once(&mut self, tile_rgb: &ImageFrame) -> Result<(ImageFrame, u32)> {
         let h = tile_rgb.height as usize;
         let w = tile_rgb.width as usize;
         let in_name = self.io_info.input_name.clone();
@@ -231,6 +263,34 @@ fn parse_nchw_hw(shape: &[i64]) -> Result<(u32, u32)> {
         )));
     }
     Ok((w as u32, h as u32))
+}
+
+fn build_cpu_only_session<F>(
+    model_id: &str,
+    eco_mode: bool,
+    mut commit_fn: F,
+) -> Result<Session>
+where
+    F: FnMut(ort::session::builder::SessionBuilder) -> ort::Result<Session>,
+{
+    let env = get_or_init_ort_env()?;
+    let mut builder = Session::builder(env).map_err(|e| {
+        UpscalerError::Inference(format!("Failed to create CPU ONNX SessionBuilder: {e}"))
+    })?;
+    builder = builder
+        .with_optimization_level(GraphOptimizationLevel::Level3)
+        .unwrap_or_else(|e| e.recover())
+        .with_intra_threads(recommended_cpu_threads(eco_mode))
+        .unwrap_or_else(|e| e.recover())
+        .with_inter_threads(1)
+        .unwrap_or_else(|e| e.recover())
+        .with_execution_providers([ort::ep::CPU::default().build()])
+        .unwrap_or_else(|e| e.recover());
+    commit_fn(builder).map_err(|e| {
+        UpscalerError::Inference(format!(
+            "Failed to load ONNX CPU fallback session for '{model_id}': {e}"
+        ))
+    })
 }
 
 fn build_session_with_fallback<F>(
@@ -327,33 +387,35 @@ pub fn platform_ep_candidates(
     {
         use ort::ep::coreml::{ComputeUnits, ModelFormat, SpecializationStrategy};
 
-        // Per PLAN.md Section 2.2: SwinIR attention blocks run more efficiently on Metal GPU
-        // (`CPUAndGPU`), while ESRGAN-family models leverage ANE + GPU (`All`) with fixed tiles.
+        // SwinIR ONNX graphs contain dynamic Pad/Slice ops that emit 0-element intermediate
+        // tensors when tile dimensions align with window_size, which CoreML EP rejects at runtime.
+        // Skip CoreML for SwinIR and use multi-threaded Apple Silicon CPU directly; ESRGAN-family
+        // models use CoreML (ANE+GPU / ANE Eco) with automatic runtime CPU fallback.
         let is_swinir = model_id.to_ascii_lowercase().contains("swinir");
-        let (compute_units, label) = if is_swinir {
-            (ComputeUnits::CPUAndGPU, "CPUAndGPU/Metal".to_string())
-        } else if eco_mode {
-            (
-                ComputeUnits::CPUAndNeuralEngine,
-                "ANE/Eco".to_string(),
-            )
-        } else {
-            (ComputeUnits::All, "ANE+GPU".to_string())
-        };
+        if !is_swinir {
+            let (compute_units, label) = if eco_mode {
+                (
+                    ComputeUnits::CPUAndNeuralEngine,
+                    "ANE/Eco".to_string(),
+                )
+            } else {
+                (ComputeUnits::All, "ANE+GPU".to_string())
+            };
 
-        let coreml_ep = ort::ep::CoreML::default()
-            .with_compute_units(compute_units)
-            .with_model_format(ModelFormat::MLProgram)
-            .with_specialization_strategy(SpecializationStrategy::FastPrediction)
-            .with_low_precision_accumulation_on_gpu(true)
-            .build();
+            let coreml_ep = ort::ep::CoreML::default()
+                .with_compute_units(compute_units)
+                .with_model_format(ModelFormat::MLProgram)
+                .with_specialization_strategy(SpecializationStrategy::FastPrediction)
+                .with_low_precision_accumulation_on_gpu(true)
+                .build();
 
-        candidates.push((
-            ExecutionProviderKind::CoreMl {
-                compute_units: label,
-            },
-            vec![coreml_ep, ort::ep::CPU::default().build()],
-        ));
+            candidates.push((
+                ExecutionProviderKind::CoreMl {
+                    compute_units: label,
+                },
+                vec![coreml_ep, ort::ep::CPU::default().build()],
+            ));
+        }
     }
 
     #[cfg(target_os = "windows")]
