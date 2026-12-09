@@ -59,7 +59,7 @@ pub fn build_catalog(
             description: "Универсальная коробочная модель ONNX FP16: фото, графика и иллюстрации с высокой чёткостью.".into(),
             tier: ModelTier::Onnx,
             scale_factor: 4,
-            size_bytes: 35_127_296, // ~33.5 MB
+            size_bytes: 33_605_809, // ~32.0 MB true FP16
             sha256: String::new(),
             download_url: "https://huggingface.co/Kim2091/UltraSharp/resolve/main/ONNX/4x-UltraSharp-fp16-opset17.onnx".into(),
             filename: "4x-UltraSharp-fp16.onnx".into(),
@@ -85,13 +85,13 @@ pub fn build_catalog(
         },
         ModelDescriptor {
             id: MODEL_ID_NMKD_SIAX.into(),
-            name: "4x-NMKD-Siax (FP16)".into(),
+            name: "4x-NMKD-Siax (FP32)".into(),
             description: "Восстановление пережатых JPEG, скриншотов, мемов и мелкого текста с очисткой артефактов.".into(),
             tier: ModelTier::Onnx,
             scale_factor: 4,
-            size_bytes: 35_651_584, // ~34 MB
+            size_bytes: 67_167_471, // ~64.1 MB (community ONNX is FP32)
             sha256: String::new(),
-            download_url: "https://huggingface.co/yuvraj108c/ComfyUI-Upscaler-Onnx/resolve/main/4x_NMKD-Siax_200k.onnx".into(),
+            download_url: "https://huggingface.co/notaneimu/onnx-image-models/resolve/main/4x_NMKD-Siax_200k.onnx".into(),
             filename: "4x-NMKD-Siax-fp16.onnx".into(),
             bundled: false,
             min_ram_gb: 4,
@@ -113,9 +113,9 @@ pub fn build_catalog(
             description: "Классическая универсальная реставрация фотографий и сжатых картинок с подавлением шума.".into(),
             tier: ModelTier::Onnx,
             scale_factor: 4,
-            size_bytes: 35_651_584, // ~34 MB
+            size_bytes: 33_606_180, // ~32.0 MB true FP16
             sha256: String::new(),
-            download_url: "https://huggingface.co/SceneWorks/real-esrgan-onnx/resolve/main/real_esrgan_x4.onnx".into(),
+            download_url: "https://huggingface.co/MonsterMMORPG/files1/resolve/main/RealESRGAN_x4plus.fp16.onnx".into(),
             filename: "realesrgan-x4plus-fp16.onnx".into(),
             bundled: false,
             min_ram_gb: 4,
@@ -137,9 +137,9 @@ pub fn build_catalog(
             description: "Усиленная слепая реставрация размытых и сильно деградировавших фото/JPEG.".into(),
             tier: ModelTier::Onnx,
             scale_factor: 4,
-            size_bytes: 35_651_584, // ~34 MB
+            size_bytes: 33_606_180, // ~32.0 MB true FP16
             sha256: String::new(),
-            download_url: "https://huggingface.co/aigchacker/BSRGANx2/resolve/main/BSRGANx4.onnx".into(),
+            download_url: "https://huggingface.co/MonsterMMORPG/files1/resolve/main/BSRGANx4.fp16.onnx".into(),
             filename: "bsrgan-x4-fp16.onnx".into(),
             bundled: false,
             min_ram_gb: 4,
@@ -157,13 +157,13 @@ pub fn build_catalog(
         },
         ModelDescriptor {
             id: MODEL_ID_SWINIR.into(),
-            name: "SwinIR-M x4 (FP16)".into(),
+            name: "SwinIR-M x4".into(),
             description: "Трансформер для естественных текстур кожи, ткани, природы и портретов без пластикового перешарпа.".into(),
             tier: ModelTier::Onnx,
             scale_factor: 4,
-            size_bytes: 50_331_648, // ~48 MB
+            size_bytes: 52_681_177, // ~50.2 MB SwinIR-M
             sha256: String::new(),
-            download_url: "https://huggingface.co/rocca/swin-ir-onnx/resolve/main/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.onnx".into(),
+            download_url: "https://huggingface.co/notaneimu/onnx-image-models/resolve/main/003_realSR_BSRGAN_DFO_s64w8_SwinIR-M_x4_GAN.onnx".into(),
             filename: "swinir-m-x4-fp16.onnx".into(),
             bundled: false,
             min_ram_gb: 6,
