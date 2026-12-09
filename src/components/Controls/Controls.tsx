@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Bookmark,
   BookmarkPlus,
   Brain,
   Check,
@@ -107,6 +108,7 @@ export const Controls: React.FC = () => {
 
   const [savingPreset, setSavingPreset] = useState(false);
   const [presetName, setPresetName] = useState("");
+  const [showPresetsTab, setShowPresetsTab] = useState(false);
 
   const selectedItem = useMemo(
     () => queue.find((i) => i.id === selectedItemId) ?? null,
@@ -159,6 +161,7 @@ export const Controls: React.FC = () => {
   }, [postKey, selectedItemId, config.tier, previewOut, requestPreview]);
 
   const setTier = (tier: ProcessingTier) => {
+    setShowPresetsTab(false);
     setConfig({ tier });
   };
 
@@ -223,14 +226,14 @@ export const Controls: React.FC = () => {
 
   return (
     <aside className="w-[340px] border-l border-zinc-800/90 bg-zinc-900/60 flex flex-col min-h-0 shrink-0">
-      {/* 3 Top Tier Tabs */}
+      {/* 4 Top Tabs: 3 Processing Tiers + Dedicated Presets Tab */}
       <div className="p-2 border-b border-zinc-800/80 shrink-0">
-        <div className="grid grid-cols-3 gap-1 bg-zinc-950/80 p-1 rounded-xl border border-zinc-800">
+        <div className="grid grid-cols-4 gap-1 bg-zinc-950/80 p-1 rounded-xl border border-zinc-800">
           <button
             type="button"
             onClick={() => setTier("math")}
-            className={`px-2 py-1.5 rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-1 ${
-              config.tier === "math"
+            className={`px-1.5 py-1.5 rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-1 ${
+              !showPresetsTab && config.tier === "math"
                 ? "bg-indigo-600 text-white shadow-sm"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70"
             }`}
@@ -241,20 +244,20 @@ export const Controls: React.FC = () => {
           <button
             type="button"
             onClick={() => setTier("aiOnnx")}
-            className={`px-2 py-1.5 rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-1 ${
-              config.tier === "aiOnnx"
+            className={`px-1.5 py-1.5 rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-1 ${
+              !showPresetsTab && config.tier === "aiOnnx"
                 ? "bg-indigo-600 text-white shadow-sm"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70"
             }`}
           >
             <Brain className="w-3.5 h-3.5 shrink-0" />
-            <span className="truncate">ИИ-Апскейл</span>
+            <span className="truncate">ИИ</span>
           </button>
           <button
             type="button"
             onClick={() => setTier("diffusion")}
-            className={`px-2 py-1.5 rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-1 ${
-              config.tier === "diffusion"
+            className={`px-1.5 py-1.5 rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-1 ${
+              !showPresetsTab && config.tier === "diffusion"
                 ? "bg-indigo-600 text-white shadow-sm"
                 : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70"
             }`}
@@ -262,11 +265,143 @@ export const Controls: React.FC = () => {
             <Sparkles className="w-3.5 h-3.5 shrink-0" />
             <span className="truncate">Pro</span>
           </button>
+          <button
+            type="button"
+            onClick={() => setShowPresetsTab(true)}
+            className={`px-1.5 py-1.5 rounded-lg text-[11px] font-medium transition-all flex items-center justify-center gap-1 relative ${
+              showPresetsTab
+                ? "bg-indigo-600 text-white shadow-sm"
+                : "text-zinc-400 hover:text-zinc-100 hover:bg-zinc-800/70"
+            }`}
+          >
+            <Bookmark className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">Пресеты</span>
+            {activePresetId && !showPresetsTab && (
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-400 shrink-0" />
+            )}
+          </button>
         </div>
       </div>
 
       {/* Scrollable Controls Body */}
       <div className="flex-1 overflow-y-auto p-3 space-y-4 min-h-0">
+        {showPresetsTab ? (
+          <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <div>
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-300">
+                  Готовые и свои пресеты
+                </h3>
+                <p className="text-[10px] text-zinc-500 mt-0.5">
+                  Применяет алгоритм, очистку и резкость (масштаб сохраняется)
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setSavingPreset((v) => !v)}
+              className="w-full py-2 px-3 rounded-lg bg-indigo-600/15 hover:bg-indigo-600/25 border border-indigo-500/40 text-indigo-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+            >
+              <BookmarkPlus className="w-3.5 h-3.5" />
+              Сохранить текущие настройки как пресет
+            </button>
+
+            {savingPreset && (
+              <form onSubmit={handleSavePreset} className="flex gap-1.5">
+                <input
+                  type="text"
+                  autoFocus
+                  placeholder="Название пресета…"
+                  value={presetName}
+                  onChange={(e) => setPresetName(e.target.value)}
+                  className="flex-1 px-2.5 py-1.5 rounded-md bg-zinc-950 border border-zinc-700 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                >
+                  <Check className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            )}
+
+            <div className="space-y-2">
+              {allPresets.map((preset) => {
+                const active = activePresetId === preset.id;
+                const tierLabel =
+                  preset.config.tier === "math"
+                    ? "Быстрый"
+                    : preset.config.tier === "aiOnnx"
+                      ? "ИИ"
+                      : "Pro";
+                return (
+                  <div
+                    key={preset.id}
+                    onClick={() =>
+                      replaceConfig(
+                        {
+                          ...structuredClone(preset.config),
+                          scale: config.scale,
+                          ecoMode: config.ecoMode,
+                        },
+                        preset.id,
+                      )
+                    }
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        replaceConfig(
+                          {
+                            ...structuredClone(preset.config),
+                            scale: config.scale,
+                            ecoMode: config.ecoMode,
+                          },
+                          preset.id,
+                        );
+                      }
+                    }}
+                    className={`group p-2.5 rounded-xl border text-left transition-colors cursor-pointer flex items-start justify-between gap-2 ${
+                      active
+                        ? "bg-indigo-600/20 border-indigo-500/70"
+                        : "bg-zinc-950/60 border-zinc-800/80 hover:border-zinc-700 hover:bg-zinc-900"
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-xs font-semibold text-zinc-100 truncate">
+                          {preset.name}
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-[9px] font-medium text-zinc-400 shrink-0">
+                          {tierLabel}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-zinc-400 leading-snug">
+                        {preset.description}
+                      </div>
+                    </div>
+                    {!preset.builtIn && (
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          deleteCustomPreset(preset.id);
+                        }}
+                        className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition-opacity shrink-0"
+                        title="Удалить пресет"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </section>
+        ) : (
+          <>
         {/* 1. Scale Selector */}
         <section className="space-y-2">
           <div className="flex items-center justify-between">
@@ -370,105 +505,7 @@ export const Controls: React.FC = () => {
           )}
         </section>
 
-        {/* 2. Presets Selector */}
-        <section className="space-y-2 border-t border-zinc-800/70 pt-3">
-          <div className="flex items-center justify-between">
-            <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-              Пресеты
-            </h3>
-            <button
-              type="button"
-              onClick={() => setSavingPreset((v) => !v)}
-              className="text-[11px] text-indigo-400 hover:text-indigo-300 flex items-center gap-1 transition-colors"
-            >
-              <BookmarkPlus className="w-3.5 h-3.5" />+ Сохранить свой
-            </button>
-          </div>
-
-          {savingPreset && (
-            <form onSubmit={handleSavePreset} className="flex gap-1.5">
-              <input
-                type="text"
-                autoFocus
-                placeholder="Название пресета…"
-                value={presetName}
-                onChange={(e) => setPresetName(e.target.value)}
-                className="flex-1 px-2.5 py-1 rounded-md bg-zinc-950 border border-zinc-700 text-xs text-zinc-100 focus:outline-none focus:border-indigo-500"
-              />
-              <button
-                type="submit"
-                className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
-              >
-                <Check className="w-3.5 h-3.5" />
-              </button>
-            </form>
-          )}
-
-          <div className="grid grid-cols-1 gap-1.5">
-            {allPresets.map((preset) => {
-              const active = activePresetId === preset.id;
-              return (
-                <div
-                  key={preset.id}
-                  onClick={() =>
-                    replaceConfig(
-                      {
-                        ...structuredClone(preset.config),
-                        scale: config.scale,
-                        ecoMode: config.ecoMode,
-                      },
-                      preset.id,
-                    )
-                  }
-                  role="button"
-                  tabIndex={0}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      replaceConfig(
-                        {
-                          ...structuredClone(preset.config),
-                          scale: config.scale,
-                          ecoMode: config.ecoMode,
-                        },
-                        preset.id,
-                      );
-                    }
-                  }}
-                  className={`group px-2.5 py-1.5 rounded-lg border text-left transition-colors cursor-pointer flex items-center justify-between gap-2 ${
-                    active
-                      ? "bg-indigo-600/20 border-indigo-500/60"
-                      : "bg-zinc-950/50 border-zinc-800/80 hover:border-zinc-700 hover:bg-zinc-900"
-                  }`}
-                >
-                  <div className="min-w-0">
-                    <div className="text-xs font-medium text-zinc-200 truncate">
-                      {preset.name}
-                    </div>
-                    <div className="text-[10px] text-zinc-500 truncate">
-                      {preset.description}
-                    </div>
-                  </div>
-                  {!preset.builtIn && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        deleteCustomPreset(preset.id);
-                      }}
-                      className="opacity-0 group-hover:opacity-100 p-1 text-zinc-500 hover:text-red-400 transition-opacity"
-                      title="Удалить пресет"
-                    >
-                      <Trash2 className="w-3 h-3" />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        </section>
-
-        {/* 3. Pre-Denoise */}
+        {/* 2. Pre-Denoise */}
         <section className="space-y-2.5 border-t border-zinc-800/70 pt-3">
           <h3 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
             Очистка до апскейла (De-JPEG)
@@ -1039,6 +1076,8 @@ export const Controls: React.FC = () => {
             )}
           </div>
         </section>
+          </>
+        )}
       </div>
     </aside>
   );
