@@ -7,6 +7,7 @@ import {
   Maximize2,
   MoveHorizontal,
   Sparkles,
+  X,
   ZoomIn,
   ZoomOut,
 } from "lucide-react";
@@ -63,6 +64,7 @@ export const Viewport: React.FC = () => {
   const previewIsRoi = useAppStore((s) => s.previewIsRoi);
   const previewError = useAppStore((s) => s.previewError);
   const requestPreview = useAppStore((s) => s.requestPreview);
+  const cancelActivePreview = useAppStore((s) => s.cancelActivePreview);
   const addFiles = useAppStore((s) => s.addFiles);
 
   const selectedItem = useMemo(
@@ -693,16 +695,27 @@ export const Viewport: React.FC = () => {
           const stageMsg = previewProgress?.message || "Обработка превью…";
           return (
             <div className="absolute bottom-3 right-3 px-3.5 py-2.5 rounded-xl bg-zinc-900/95 backdrop-blur-md border border-zinc-700/90 text-xs text-zinc-200 shadow-2xl z-20 min-w-[230px] space-y-1.5">
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2 min-w-0">
                   <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-400 shrink-0" />
                   <span className="truncate text-[11px] font-medium text-zinc-100">
                     {stageMsg}
                   </span>
                 </div>
-                <span className="font-mono text-[11px] font-semibold text-indigo-300 tabular-nums shrink-0">
-                  {pct}%
-                </span>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <span className="font-mono text-[11px] font-semibold text-indigo-300 tabular-nums">
+                    {pct}%
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void cancelActivePreview()}
+                    className="px-1.5 py-0.5 rounded bg-red-500/20 hover:bg-red-500/35 border border-red-500/40 text-red-200 text-[10px] font-medium flex items-center gap-0.5 transition-colors"
+                    title="Отменить текущий расчёт"
+                  >
+                    <X className="w-3 h-3" />
+                    Отменить
+                  </button>
+                </div>
               </div>
 
               <div className="w-full h-1.5 bg-zinc-800 rounded-full overflow-hidden">

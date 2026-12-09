@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   addFilesToQueue,
   cancelJob,
+  cancelPreview,
   clearQueue,
   deleteModel,
   downloadModel,
@@ -149,6 +150,7 @@ interface AppState {
   removeItem: (itemId: string) => Promise<void>;
   clearAllQueue: () => Promise<void>;
   requestPreview: (roi?: RoiRect | null) => Promise<void>;
+  cancelActivePreview: () => Promise<void>;
   startModelDownload: (modelId: string) => Promise<void>;
   removeInstalledModel: (modelId: string) => Promise<void>;
   setExportBusy: (busy: boolean, jobId?: string | null) => void;
@@ -502,12 +504,37 @@ export const useAppStore = create<AppState>((set, get) => ({
       }));
     } catch (err) {
       if (seq !== previewRequestSeq) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.toLowerCase().includes("cancel")) {
+        set({
+          previewLoading: false,
+          previewProgress: null,
+          previewError: null,
+        });
+        get().showToast("info", "Обработка отменена");
+        return;
+      }
       set({
         previewLoading: false,
         previewProgress: null,
-        previewError: err instanceof Error ? err.message : String(err),
+        previewError: msg,
       });
     }
+  },
+
+  cancelActivePreview: async () => {
+    previewRequestSeq++;
+    try {
+      await cancelPreview();
+    } catch {
+      // ignore
+    }
+    set({
+      previewLoading: false,
+      previewProgress: null,
+      previewError: null,
+    });
+    get().showToast("info", "Отмена обработки…");
   },
 
   startModelDownload: async (modelId) => {

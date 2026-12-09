@@ -122,6 +122,7 @@ pub fn run() {
             commands::remove_queue_item,
             commands::clear_queue,
             commands::render_preview,
+            commands::cancel_preview,
             commands::export_single,
             commands::export_batch_folder,
             commands::export_batch_zip,

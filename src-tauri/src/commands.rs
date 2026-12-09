@@ -103,6 +103,12 @@ pub async fn render_preview(
     .map_err(|e| UpscalerError::Other(format!("Preview render task panicked: {e}")))?
 }
 
+/// 6b. Cooperatively cancel the currently running preview render between tiles.
+#[tauri::command]
+pub fn cancel_preview(state: State<'_, AppState>) {
+    state.cancel_preview();
+}
+
 /// 7. Process and export a single queued item at full resolution to `output_path`.
 /// Returns elapsed milliseconds (`u64`).
 #[tauri::command]

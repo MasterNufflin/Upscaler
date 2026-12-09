@@ -132,6 +132,8 @@ pub struct AppState {
     preview_rev: Arc<AtomicU64>,
     /// Active cancellable background jobs (batch exports and model downloads).
     pub active_jobs: Arc<RwLock<HashMap<String, Arc<AtomicBool>>>>,
+    /// Cooperative cancellation flag for the currently running preview render.
+    pub preview_cancel: Arc<AtomicBool>,
     /// Lazily initialized Level 1 `wgpu` GPU engine (Metal / DX12 / Vulkan).
     gpu_engine: Arc<OnceLock<std::result::Result<Arc<GpuMathEngine>, String>>>,
     /// Level 2 ONNX Runtime AI upscaling engine.
@@ -186,6 +188,7 @@ impl AppState {
             ai_raw_cache: Arc::new(RwLock::new(HashMap::new())),
             preview_rev: Arc::new(AtomicU64::new(0)),
             active_jobs: Arc::new(RwLock::new(HashMap::new())),
+            preview_cancel: Arc::new(AtomicBool::new(false)),
             gpu_engine: Arc::new(OnceLock::new()),
             onnx_engine,
             diffusion_engine,
@@ -374,6 +377,11 @@ impl AppState {
         self.ai_raw_cache.write().clear();
     }
 
+    /// Cancel the currently running preview render (checked between ONNX tiles).
+    pub fn cancel_preview(&self) {
+        self.preview_cancel.store(true, Ordering::Relaxed);
+    }
+
     /// Look up the file path for a queued `item_id`.
     pub fn get_queue_path(&self, item_id: &str) -> Result<PathBuf> {
         self.queue
@@ -536,9 +544,12 @@ impl AppState {
                         working_frame.clone()
                     };
 
-                    let ai_out = self
-                        .onnx_engine
-                        .process(&pre_frame, &effective_config, progress_cb)?;
+                    let ai_out = self.onnx_engine.process_with_cancel(
+                        &pre_frame,
+                        &effective_config,
+                        progress_cb,
+                        Some(self.preview_cancel.as_ref()),
+                    )?;
                     self.lifecycle.touch();
                     let arc = Arc::new(ai_out);
                     self.insert_ai_raw_frame(cache_key, Arc::clone(&arc));
@@ -619,6 +630,7 @@ impl AppState {
         roi: Option<RoiRect>,
         progress_cb: Option<ProgressCallback<'_>>,
     ) -> Result<PreviewResult> {
+        self.preview_cancel.store(false, Ordering::Relaxed);
         if let Some(cb) = progress_cb {
             cb(0.01, "Декодирование кадра…");
         }

@@ -528,6 +528,11 @@ export async function exportBatchZip(
   });
 }
 
+export async function cancelPreview(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("cancel_preview");
+}
+
 export async function cancelJob(jobId: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("cancel_job", { jobId });

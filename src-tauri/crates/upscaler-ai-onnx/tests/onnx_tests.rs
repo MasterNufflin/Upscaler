@@ -446,14 +446,14 @@ fn test_real_installed_models_if_present() {
             continue;
         }
         let engine = OnnxUpscaleEngine::new().with_models_dir(&models_dir);
-        let src = make_gradient_frame(64, 64, false);
+        let src = make_gradient_frame(256, 256, false);
         let cfg = PipelineConfig {
             tier: ProcessingTier::AiOnnx,
-            scale: ScaleMode::Factor { factor: 2.0 },
+            scale: ScaleMode::Factor { factor: 4.0 },
             ai_onnx: AiOnnxConfig {
                 model_id: model_id.into(),
-                tile_size: 64,
-                tile_overlap: 8,
+                tile_size: 256,
+                tile_overlap: 16,
                 use_fp16: true,
             },
             ..Default::default()
@@ -462,15 +462,24 @@ fn test_real_installed_models_if_present() {
         let out = engine
             .process(&src, &cfg, None)
             .unwrap_or_else(|e| panic!("Model {model_id} failed: {e}"));
+        let first_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Run a second tile with different pixels (busting stage cache) to measure pure inference speed!
+        let src2 = make_gradient_frame(256, 256, true);
+        let t1 = std::time::Instant::now();
+        let _out2 = engine
+            .process(&src2, &cfg, None)
+            .unwrap_or_else(|e| panic!("Model {model_id} 2nd run failed: {e}"));
+        let second_ms = t1.elapsed().as_secs_f64() * 1000.0;
         println!(
-            "Real model '{}' OK -> {}x{} on {:?} in {:.1} ms",
+            "Real model '{}' 256x256->{}x{} on {:?}: 1st(load+compile+run)={:.1} ms, 2nd(pure inference)={:.1} ms",
             model_id,
             out.width,
             out.height,
             engine.active_ep(),
-            t0.elapsed().as_secs_f64() * 1000.0
+            first_ms,
+            second_ms
         );
-        assert_eq!((out.width, out.height), (128, 128));
+        assert_eq!((out.width, out.height), (1024, 1024));
         engine.unload();
     }
 }

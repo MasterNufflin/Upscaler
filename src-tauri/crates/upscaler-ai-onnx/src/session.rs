@@ -391,27 +391,29 @@ pub fn platform_ep_candidates(
     {
         use ort::ep::coreml::{ComputeUnits, ModelFormat, SpecializationStrategy};
 
-        // SwinIR ONNX graphs contain dynamic Pad/Slice ops that emit 0-element intermediate
-        // tensors when tile dimensions align with window_size, which CoreML EP rejects at runtime.
-        // Skip CoreML for SwinIR and use multi-threaded Apple Silicon CPU directly; ESRGAN-family
-        // models use CoreML (ANE+GPU / ANE Eco) with automatic runtime CPU fallback.
+        // SwinIR ONNX graphs contain dynamic Shifted-Window Pad/Slice ops that produce 0-element
+        // intermediate tensors rejected by Apple CoreML EP (`coreml_execution_provider.cc:226`).
+        // Skip CoreML for SwinIR directly (saving ~5s of failed CoreML compile overhead); all
+        // ESRGAN-family models (4x-UltraSharp, NMKD-Siax, Real-ESRGAN, BSRGAN) run on CoreML ANE+GPU.
         let is_swinir = model_id.to_ascii_lowercase().contains("swinir");
         if !is_swinir {
             let (compute_units, label) = if eco_mode {
-                (
-                    ComputeUnits::CPUAndNeuralEngine,
-                    "ANE/Eco".to_string(),
-                )
+                (ComputeUnits::CPUAndNeuralEngine, "ANE/Eco".to_string())
             } else {
                 (ComputeUnits::All, "ANE+GPU".to_string())
             };
 
-            let coreml_ep = ort::ep::CoreML::default()
+            let mut coreml_builder = ort::ep::CoreML::default()
                 .with_compute_units(compute_units)
                 .with_model_format(ModelFormat::MLProgram)
                 .with_specialization_strategy(SpecializationStrategy::FastPrediction)
-                .with_low_precision_accumulation_on_gpu(true)
-                .build();
+                .with_low_precision_accumulation_on_gpu(true);
+
+            if let Some(cache_dir) = coreml_model_cache_dir() {
+                coreml_builder = coreml_builder.with_model_cache_dir(cache_dir);
+            }
+
+            let coreml_ep = coreml_builder.build();
 
             candidates.push((
                 ExecutionProviderKind::CoreMl {
@@ -478,6 +480,21 @@ pub fn platform_ep_candidates(
     ));
 
     candidates
+}
+
+#[cfg(target_os = "macos")]
+fn coreml_model_cache_dir() -> Option<String> {
+    let home = std::env::var_os("HOME")?;
+    let dir = PathBuf::from(home)
+        .join("Library")
+        .join("Caches")
+        .join("Upscaler")
+        .join("coreml_cache");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        dir.to_str().map(|s| s.to_string())
+    } else {
+        None
+    }
 }
 
 fn inspect_model_io(session: &Session, model_id: &str) -> Result<ModelIoInfo> {

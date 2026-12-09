@@ -3,6 +3,7 @@
 //! fast ROI preview, and `ModelLifecycle` memory management.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -100,7 +101,9 @@ impl OnnxUpscaleEngine {
         &self.stage_cache
     }
 
-    /// Select the tile size from `config.ai_onnx.tile_size` (0 = auto `512` or `256` based on memory budget).
+    /// Select the tile size from `config.ai_onnx.tile_size`.
+    /// On macOS Apple Silicon, default to fixed `256` so CoreML compiles once, caches on disk,
+    /// and keeps RRDBNet intermediate tensors inside M4 GPU/ANE cache (avoiding 512px stalls).
     pub fn select_tile_size(&self, requested: u32, fixed_input_hw: Option<(u32, u32)>) -> u32 {
         if let Some((fh, fw)) = fixed_input_hw {
             if fh == fw && fh >= 8 {
@@ -109,6 +112,8 @@ impl OnnxUpscaleEngine {
         }
         if requested > 0 {
             requested.clamp(16, 1024)
+        } else if cfg!(target_os = "macos") {
+            256
         } else {
             TileGrid::recommended_tile_size(self.memory_budget_gb)
         }
@@ -172,7 +177,7 @@ impl OnnxUpscaleEngine {
             cached
         } else {
             let (upscaled_padded, observed_scale) =
-                self.run_onnx_tiled(&cropped, config, progress_cb)?;
+                self.run_onnx_tiled(&cropped, config, progress_cb, None)?;
 
             // Strip context padding at native model scale before supersampling to exact ROI dimensions.
             let crop_x = (clamped_roi.x - pad_x0) * observed_scale;
@@ -231,12 +236,20 @@ impl OnnxUpscaleEngine {
         input: &ImageFrame,
         config: &PipelineConfig,
         progress_cb: Option<ProgressCallback<'_>>,
+        cancel_flag: Option<&AtomicBool>,
     ) -> Result<(ImageFrame, u32)> {
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(UpscalerError::Cancelled);
+        }
         if let Some(cb) = progress_cb {
-            cb(0.02, "Preparing ONNX session");
+            cb(0.02, "Загрузка модели и компиляция CoreML…");
         }
 
         self.ensure_session_loaded(config)?;
+
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(UpscalerError::Cancelled);
+        }
 
         let split = split_rgb_alpha(input)?;
         let rgb = &split.rgb_frame;
@@ -250,9 +263,10 @@ impl OnnxUpscaleEngine {
         let expected_scale = session.io_info.scale_factor.max(1);
 
         let mut tile_size = self.select_tile_size(config.ai_onnx.tile_size, fixed_hw);
-        // For dynamic models, if the entire frame is smaller than `tile_size`, avoid unnecessary huge padding
-        // unless fixed shape is required. Keep tile_size >= 8 and aligned to 8 for ANE/GPU efficiency.
-        if fixed_hw.is_none() && config.ai_onnx.tile_size == 0 {
+        // On non-macOS dynamic models, shrink tile_size to avoid over-padding tiny images.
+        // On macOS keep fixed `256` when `tile_size == 0` so CoreML reuses the single cached
+        // compiled MLProgram without recompiling for every distinct ROI / image dimension.
+        if !cfg!(target_os = "macos") && fixed_hw.is_none() && config.ai_onnx.tile_size == 0 {
             let max_dim = rgb.width.max(rgb.height);
             if max_dim < tile_size {
                 tile_size = ((max_dim + 7) & !7).max(8);
@@ -278,8 +292,25 @@ impl OnnxUpscaleEngine {
         let mut observed_scale = expected_scale;
 
         for (idx, tile) in grid.tiles().iter().enumerate() {
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(UpscalerError::Cancelled);
+            }
+
+            let ep_label = session.active_ep.display_name();
+            if let Some(cb) = progress_cb {
+                let start_frac = 0.05 + 0.80 * (idx as f32 / total_tiles as f32);
+                cb(
+                    start_frac,
+                    &format!("{ep_label}: тайл {}/{} ({tile_size}×{tile_size})…", idx + 1, total_tiles),
+                );
+            }
+
             let tile_in = extract_tile_padded(rgb, tile)?;
             let (tile_out, tile_scale) = session.infer_tile(&tile_in)?;
+
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(UpscalerError::Cancelled);
+            }
 
             if idx == 0 {
                 observed_scale = tile_scale;
@@ -310,11 +341,12 @@ impl OnnxUpscaleEngine {
                 acc.add_tile(&adjusted_tile, &tile_out)?;
             }
 
+            let ep_after = session.active_ep.display_name();
             if let Some(cb) = progress_cb {
                 let frac = 0.05 + 0.80 * ((idx + 1) as f32 / total_tiles as f32);
                 cb(
                     frac,
-                    &format!("ONNX inference tile {}/{}", idx + 1, total_tiles),
+                    &format!("{ep_after}: готово {}/{} тайлов", idx + 1, total_tiles),
                 );
             }
         }
@@ -387,30 +419,26 @@ impl TileSpecExt for upscaler_core::tiling::TileSpec {
     }
 }
 
-impl Default for OnnxUpscaleEngine {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl UpscaleEngine for OnnxUpscaleEngine {
-    fn name(&self) -> &str {
-        "onnx-ai-engine"
-    }
-
-    fn process(
+impl OnnxUpscaleEngine {
+    /// Run full ONNX upscaling with optional cooperative cancellation checked between every tile.
+    pub fn process_with_cancel(
         &self,
         frame: &ImageFrame,
         config: &PipelineConfig,
         progress_cb: Option<ProgressCallback<'_>>,
+        cancel_flag: Option<&AtomicBool>,
     ) -> Result<ImageFrame> {
         let (target_w, target_h) = config.scale.target_dimensions(frame.width, frame.height);
+
+        if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(UpscalerError::Cancelled);
+        }
 
         // Optional Level 1 Pre-Denoise before neural network (runs at source resolution)
         let working_input = if let Some(ref gpu) = self.gpu_engine {
             if config.pre_denoise.mode != DenoiseMode::Off && config.pre_denoise.strength > 0.001 {
                 if let Some(cb) = progress_cb {
-                    cb(0.01, "Applying GPU pre-denoise");
+                    cb(0.01, "Очистка шума на GPU…");
                 }
                 gpu.apply_pre_denoise(frame, &config.pre_denoise)?
             } else {
@@ -430,14 +458,18 @@ impl UpscaleEngine for OnnxUpscaleEngine {
 
         let raw_ai = if let Some(cached) = self.stage_cache.get(&cache_key) {
             if let Some(cb) = progress_cb {
-                cb(0.90, "AI stage cache hit (skipping neural network)");
+                cb(0.90, "Кэш ИИ • пропуск нейросети");
             }
             cached
         } else {
-            let (native_out, _scale) = self.run_onnx_tiled(&working_input, config, progress_cb)?;
+            let (native_out, _scale) =
+                self.run_onnx_tiled(&working_input, config, progress_cb, cancel_flag)?;
 
+            if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(UpscalerError::Cancelled);
+            }
             if let Some(cb) = progress_cb {
-                cb(0.88, "Supersampling to target resolution");
+                cb(0.88, "Супер-сэмплинг до целевого размера…");
             }
             let resized = self.supersample_to_target(&native_out, target_w, target_h)?;
             self.stage_cache.insert(cache_key, resized.clone());
@@ -445,14 +477,35 @@ impl UpscaleEngine for OnnxUpscaleEngine {
         };
 
         if let Some(cb) = progress_cb {
-            cb(0.95, "Applying post-processing");
+            cb(0.95, "Пост-обработка на GPU…");
         }
         let final_frame = self.apply_optional_post_process(&raw_ai, config)?;
 
         if let Some(cb) = progress_cb {
-            cb(1.0, "ONNX upscale complete");
+            cb(1.0, "Готово");
         }
         Ok(final_frame)
+    }
+}
+
+impl Default for OnnxUpscaleEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UpscaleEngine for OnnxUpscaleEngine {
+    fn name(&self) -> &str {
+        "onnx-ai-engine"
+    }
+
+    fn process(
+        &self,
+        frame: &ImageFrame,
+        config: &PipelineConfig,
+        progress_cb: Option<ProgressCallback<'_>>,
+    ) -> Result<ImageFrame> {
+        self.process_with_cancel(frame, config, progress_cb, None)
     }
 }
 
