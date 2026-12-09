@@ -61,7 +61,7 @@ pub fn build_catalog(
             scale_factor: 4,
             size_bytes: 35_127_296, // ~33.5 MB
             sha256: String::new(),
-            download_url: "https://huggingface.co/Kim2091/UltraSharp/resolve/main/4x-UltraSharp.onnx".into(),
+            download_url: "https://huggingface.co/Kim2091/UltraSharp/resolve/main/ONNX/4x-UltraSharp-fp16-opset17.onnx".into(),
             filename: "4x-UltraSharp-fp16.onnx".into(),
             bundled: true,
             min_ram_gb: 4,
@@ -91,7 +91,7 @@ pub fn build_catalog(
             scale_factor: 4,
             size_bytes: 35_651_584, // ~34 MB
             sha256: String::new(),
-            download_url: "https://huggingface.co/uwg/upscaler/resolve/main/ESRGAN/4x_NMKD-Siax_200k.onnx".into(),
+            download_url: "https://huggingface.co/yuvraj108c/ComfyUI-Upscaler-Onnx/resolve/main/4x_NMKD-Siax_200k.onnx".into(),
             filename: "4x-NMKD-Siax-fp16.onnx".into(),
             bundled: false,
             min_ram_gb: 4,
@@ -115,7 +115,7 @@ pub fn build_catalog(
             scale_factor: 4,
             size_bytes: 35_651_584, // ~34 MB
             sha256: String::new(),
-            download_url: "https://huggingface.co/qualcomm/Real-ESRGAN-x4plus/resolve/main/Real-ESRGAN-x4plus.onnx".into(),
+            download_url: "https://huggingface.co/SceneWorks/real-esrgan-onnx/resolve/main/real_esrgan_x4.onnx".into(),
             filename: "realesrgan-x4plus-fp16.onnx".into(),
             bundled: false,
             min_ram_gb: 4,
