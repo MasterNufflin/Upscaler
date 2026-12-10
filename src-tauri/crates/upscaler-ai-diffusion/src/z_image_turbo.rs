@@ -36,6 +36,7 @@ pub const Z_IMAGE_TURBO_GGUF_FILENAME: &str = "z-image-turbo-2k-q4_k_m.gguf";
 pub struct SdTileInvocation {
     pub model_path: PathBuf,
     pub vae_path: Option<PathBuf>,
+    pub llm_path: Option<PathBuf>,
     pub init_image: PathBuf,
     pub output_image: PathBuf,
     pub width: u32,
@@ -48,12 +49,24 @@ pub struct SdTileInvocation {
     pub seed: i64,
 }
 
+fn is_z_image_model(model_path: &Path) -> bool {
+    let lower = model_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    lower.contains("z-image") || lower.contains("z_image")
+}
+
 /// Build platform-appropriate CLI arguments for `stable-diffusion.cpp` (`sd` / `sd-cli`).
 ///
+/// - Uses `-M img_gen` with `-i <init_image>` (the `stable-diffusion.cpp` img2img invocation).
+/// - Uses `--diffusion-model` + `--vae` + `--llm` for Z-Image-Turbo standalone DiT models,
+///   falling back to `-m` for monolithic checkpoints.
 /// - Enforces recommended `img2img` denoise bounds (`0.15..=0.35`) and turbo steps (`4..=8`).
 /// - Enables `--vae-tiling` when `opts.tiled_vae` is true (critical for 16 GB unified memory).
-/// - On macOS: uses the native Metal backend built into `sd` and reduces CPU threads in `eco_mode`.
-/// - On Windows: supports CUDA/Vulkan `sd` builds and passes `--offload-to-cpu` in `eco_mode`
+/// - On macOS: uses the native Metal backend built into `sd-cli`, caps CPU threads, and offloads
+///   inactive weights in `eco_mode`.
+/// - On Windows: supports CUDA/Vulkan `sd-cli` builds and passes `--offload-to-cpu` in `eco_mode`
 ///   to stay within 8-12 GB VRAM cards.
 pub fn build_sd_cli_args(opts: &SdTileInvocation) -> Vec<String> {
     let strength = opts.denoise.clamp(0.15, 0.35);
@@ -64,16 +77,26 @@ pub fn build_sd_cli_args(opts: &SdTileInvocation) -> Vec<String> {
         opts.prompt.trim()
     };
 
+    let use_standalone_dit = opts.llm_path.is_some() || is_z_image_model(&opts.model_path);
     let mut args: Vec<String> = vec![
-        "--mode".into(),
-        "img2img".into(),
-        "-m".into(),
+        "-M".into(),
+        "img_gen".into(),
+        if use_standalone_dit {
+            "--diffusion-model".into()
+        } else {
+            "-m".into()
+        },
         opts.model_path.to_string_lossy().into_owned(),
     ];
 
     if let Some(ref vae) = opts.vae_path {
         args.push("--vae".into());
         args.push(vae.to_string_lossy().into_owned());
+    }
+
+    if let Some(ref llm) = opts.llm_path {
+        args.push("--llm".into());
+        args.push(llm.to_string_lossy().into_owned());
     }
 
     args.extend([
@@ -104,7 +127,7 @@ pub fn build_sd_cli_args(opts: &SdTileInvocation) -> Vec<String> {
     #[cfg(target_os = "macos")]
     {
         // stable-diffusion.cpp on Apple Silicon uses Metal automatically; cap CPU threads
-        // under passive cooling (MacBook Air M4 Eco Mode).
+        // and offload inactive weights under passive cooling / 16 GB unified memory.
         if opts.eco_mode {
             let cores = std::thread::available_parallelism()
                 .map(|n| n.get())
@@ -112,6 +135,7 @@ pub fn build_sd_cli_args(opts: &SdTileInvocation) -> Vec<String> {
             let eco_threads = (cores / 2).clamp(2, 4);
             args.push("-t".into());
             args.push(eco_threads.to_string());
+            args.push("--offload-to-cpu".into());
         }
     }
 
@@ -302,9 +326,28 @@ fn find_companion_vae(model_path: &Path) -> Option<PathBuf> {
     let dir = model_path.parent()?;
     for name in [
         "ae.safetensors",
+        "ae.sft",
         "z-image-turbo-vae.safetensors",
         "vae.safetensors",
         "vae.gguf",
+    ] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Look for the companion Qwen3-4B LLM text encoder required by Z-Image-Turbo.
+fn find_companion_llm(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    for name in [
+        "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "qwen3-4b-instruct-2507-q4_k_m.gguf",
+        "Qwen3-4B-Q4_K_M.gguf",
+        "qwen_3_4b.safetensors",
+        "qwen3-4b.gguf",
     ] {
         let p = dir.join(name);
         if p.is_file() {
@@ -423,6 +466,24 @@ impl ZImageTurboRunner {
         let model_path =
             resolve_gguf_model(&config.diffusion.model_id, self.models_dir.as_deref())?;
         let vae_path = find_companion_vae(&model_path);
+        let llm_path = find_companion_llm(&model_path);
+
+        if is_z_image_model(&model_path) {
+            if vae_path.is_none() {
+                return Err(UpscalerError::ModelNotFound(
+                    "Z-Image-Turbo companion VAE ('ae.safetensors') is not installed. \
+                     Open Model Manager and install/update the 'Ultimate Tile Diffusion (Z-Image-Turbo 2K GGUF)' module."
+                        .into(),
+                ));
+            }
+            if llm_path.is_none() {
+                return Err(UpscalerError::ModelNotFound(
+                    "Z-Image-Turbo companion text encoder ('Qwen3-4B-Instruct-2507-Q4_K_M.gguf') is not installed. \
+                     Open Model Manager and install/update the 'Ultimate Tile Diffusion (Z-Image-Turbo 2K GGUF)' module."
+                        .into(),
+                ));
+            }
+        }
 
         let (target_w, target_h) = config.scale.target_dimensions(frame.width, frame.height);
 
@@ -468,6 +529,7 @@ impl ZImageTurboRunner {
             let invocation = SdTileInvocation {
                 model_path: model_path.clone(),
                 vae_path: vae_path.clone(),
+                llm_path: llm_path.clone(),
                 init_image: in_png,
                 output_image: out_png.clone(),
                 width: tile.src_width,

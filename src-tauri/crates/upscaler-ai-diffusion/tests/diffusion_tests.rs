@@ -190,6 +190,7 @@ fn test_z_image_turbo_cli_args_and_tile_grid_orchestration() {
     let inv = SdTileInvocation {
         model_path: PathBuf::from("/models/z-image-turbo-2k-q4_k_m.gguf"),
         vae_path: Some(PathBuf::from("/models/ae.safetensors")),
+        llm_path: Some(PathBuf::from("/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf")),
         init_image: PathBuf::from("/tmp/tile_in.png"),
         output_image: PathBuf::from("/tmp/tile_out.png"),
         width: 1024,
@@ -203,13 +204,19 @@ fn test_z_image_turbo_cli_args_and_tile_grid_orchestration() {
     };
 
     let args = build_sd_cli_args(&inv);
-    assert!(args.windows(2).any(|w| w == ["--mode", "img2img"]));
+    assert!(args.windows(2).any(|w| w == ["-M", "img_gen"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--diffusion-model", "/models/z-image-turbo-2k-q4_k_m.gguf"]));
+    assert!(args.windows(2).any(|w| w == ["--vae", "/models/ae.safetensors"]));
+    assert!(args
+        .windows(2)
+        .any(|w| w == ["--llm", "/models/Qwen3-4B-Instruct-2507-Q4_K_M.gguf"]));
     assert!(args.windows(2).any(|w| w == ["--strength", "0.35"]));
     assert!(args.windows(2).any(|w| w == ["--steps", "4"]));
     assert!(args.windows(2).any(|w| w == ["-W", "1024"]));
     assert!(args.windows(2).any(|w| w == ["-H", "1024"]));
     assert!(args.windows(2).any(|w| w == ["-p", DEFAULT_Z_IMAGE_PROMPT]));
-    assert!(args.windows(2).any(|w| w == ["--vae", "/models/ae.safetensors"]));
     assert!(args.iter().any(|a| a == "--vae-tiling"));
 
     // Lower clamp check + tiled_vae=false
@@ -257,9 +264,11 @@ fn test_z_image_turbo_end_to_end_tiled_orchestration_with_mock_sd_cli() {
     let tmp = std::env::temp_dir().join(format!("upscaler-mock-sd-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&tmp).unwrap();
 
-    // Create dummy GGUF file + executable mock `sd-cli` shell script that parses `-i` and `-o` and copies input tile to output
+    // Create dummy GGUF + companion VAE & LLM + executable mock `sd-cli` shell script
     let fake_gguf = tmp.join("z-image-turbo-2k-q4_k_m.gguf");
     std::fs::write(&fake_gguf, b"GGUF_MOCK").unwrap();
+    std::fs::write(tmp.join("ae.safetensors"), b"VAE_MOCK").unwrap();
+    std::fs::write(tmp.join("Qwen3-4B-Instruct-2507-Q4_K_M.gguf"), b"LLM_MOCK").unwrap();
 
     let mock_sd = tmp.join("sd-cli");
     let script = r#"#!/bin/sh

@@ -12,6 +12,64 @@ pub const MODEL_ID_Z_IMAGE_TURBO: &str = "z-image-turbo-2k-gguf";
 pub const MODEL_ID_SEEDVR2: &str = "seedvr2-3b-fp8";
 pub const MODEL_ID_NVIDIA_CUDA_WIN: &str = "nvidia-cuda-tensorrt-win";
 
+/// Companion weights and runtime archive required by `z-image-turbo-2k-gguf`.
+pub const Z_IMAGE_TURBO_VAE_FILENAME: &str = "ae.safetensors";
+pub const Z_IMAGE_TURBO_VAE_URL: &str =
+    "https://huggingface.co/Comfy-Org/z_image_turbo/resolve/main/split_files/vae/ae.safetensors";
+pub const Z_IMAGE_TURBO_VAE_SIZE_BYTES: u64 = 335_304_388;
+
+pub const Z_IMAGE_TURBO_LLM_FILENAME: &str = "Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
+pub const Z_IMAGE_TURBO_LLM_URL: &str =
+    "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf";
+pub const Z_IMAGE_TURBO_LLM_SIZE_BYTES: u64 = 2_497_281_120;
+
+/// Prebuilt `stable-diffusion.cpp` release archive URL for the current platform.
+pub fn sd_cpp_release_archive_url() -> Option<(&'static str, u64)> {
+    #[cfg(target_os = "macos")]
+    {
+        Some((
+            "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1221-9e2415c/sd-master-9e2415c-bin-Darwin-macOS-26.7.3-arm64.zip",
+            48_482_591,
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some((
+            "https://github.com/leejet/stable-diffusion.cpp/releases/download/master-1221-9e2415c/sd-master-9e2415c-bin-win-vulkan-x64.zip",
+            35_000_000,
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Expected relative path of the `sd-cli` executable inside `models_dir`.
+pub fn sd_cli_binary_path(models_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        models_dir.join("bin").join("sd-cli.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        models_dir.join("bin").join("sd-cli")
+    }
+}
+
+/// Check whether all required files for `z-image-turbo-2k-gguf` are present on disk.
+pub fn is_z_image_turbo_bundle_complete(models_dir: &Path, main_filename: &str) -> bool {
+    let required = [
+        models_dir.join(main_filename),
+        models_dir.join(Z_IMAGE_TURBO_VAE_FILENAME),
+        models_dir.join(Z_IMAGE_TURBO_LLM_FILENAME),
+        sd_cli_binary_path(models_dir),
+    ];
+    required
+        .iter()
+        .all(|p| p.is_file() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
+}
+
 /// Cross-platform model storage directory:
 /// - macOS: `~/Library/Application Support/Upscaler/models`
 /// - Windows: `%LOCALAPPDATA%\Upscaler\models`
@@ -185,7 +243,7 @@ pub fn build_catalog(
             description: "Модуль stable-diffusion.cpp + GGUF Q4_K_M + Tiled VAE для генеративной детализации иллюстраций, рендеров и пейзажей до 4K/8K.".into(),
             tier: ModelTier::DiffusionSdCpp,
             scale_factor: 2,
-            size_bytes: 4_831_838_208, // ~4.5 GB
+            size_bytes: 6_745_318_403, // ~6.3 GiB (Z-Image-Turbo GGUF + Qwen3-4B LLM + FLUX VAE + sd-cli)
             sha256: String::new(),
             download_url: "https://huggingface.co/leejet/Z-Image-Turbo-GGUF/resolve/main/z_image_turbo-Q4_K.gguf".into(),
             filename: "z-image-turbo-2k-q4_k_m.gguf".into(),
@@ -264,6 +322,14 @@ pub fn resolve_model_status(
     models_dir: &Path,
     bundled_dir: Option<&Path>,
 ) -> ModelStatus {
+    if model.id == MODEL_ID_Z_IMAGE_TURBO {
+        return if is_z_image_turbo_bundle_complete(models_dir, &model.filename) {
+            ModelStatus::Installed
+        } else {
+            ModelStatus::NotInstalled
+        };
+    }
+
     let user_path = models_dir.join(&model.filename);
     if user_path.is_file() {
         if let Ok(meta) = std::fs::metadata(&user_path) {
