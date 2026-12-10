@@ -70,6 +70,84 @@ pub fn is_z_image_turbo_bundle_complete(models_dir: &Path, main_filename: &str) 
         .all(|p| p.is_file() && std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
 }
 
+/// Prebuilt Astral `uv` standalone binary archive URL used to bootstrap an isolated
+/// portable Python 3.12 runtime for SeedVR2 without requiring system Python.
+pub fn uv_release_archive_url() -> Option<(&'static str, &'static str, u64)> {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        Some((
+            "https://github.com/astral-sh/uv/releases/download/0.13.14/uv-aarch64-apple-darwin.tar.gz",
+            "uv-runtime.tar.gz",
+            14_966_628,
+        ))
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        Some((
+            "https://github.com/astral-sh/uv/releases/download/0.13.14/uv-x86_64-apple-darwin.tar.gz",
+            "uv-runtime.tar.gz",
+            15_500_000,
+        ))
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some((
+            "https://github.com/astral-sh/uv/releases/download/0.13.14/uv-x86_64-pc-windows-msvc.zip",
+            "uv-runtime.zip",
+            16_057_989,
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+/// Expected path of the extracted `uv` executable inside `models_dir/bin/`.
+pub fn uv_binary_path(models_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        models_dir.join("bin").join("uv.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        models_dir.join("bin").join("uv")
+    }
+}
+
+/// Expected path of the isolated SeedVR2 Python interpreter inside `models_dir/seedvr2-venv/`.
+pub fn seedvr2_python_binary_path(models_dir: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        models_dir
+            .join("seedvr2-venv")
+            .join("Scripts")
+            .join("python.exe")
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        models_dir.join("seedvr2-venv").join("bin").join("python3")
+    }
+}
+
+/// Marker file written after `seedvr2-venv` dependencies (`torch`, `safetensors`, `numpy`, `pillow`,
+/// and `pywin32` on Windows) finish installing cleanly.
+pub fn seedvr2_runtime_ready_marker(models_dir: &Path) -> PathBuf {
+    models_dir.join("seedvr2-venv").join(".upscaler-ready")
+}
+
+/// Check whether SeedVR2 weights AND its isolated portable Python runtime are installed.
+pub fn is_seedvr2_bundle_complete(models_dir: &Path, main_filename: &str) -> bool {
+    let weights = models_dir.join(main_filename);
+    let weights_ok = weights.is_file()
+        && std::fs::metadata(&weights)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    let python_ok = seedvr2_python_binary_path(models_dir).is_file();
+    let ready_ok = seedvr2_runtime_ready_marker(models_dir).is_file();
+    weights_ok && python_ok && ready_ok
+}
+
 /// Cross-platform model storage directory:
 /// - macOS: `~/Library/Application Support/Upscaler/models`
 /// - Windows: `%LOCALAPPDATA%\Upscaler\models`
@@ -324,6 +402,14 @@ pub fn resolve_model_status(
 ) -> ModelStatus {
     if model.id == MODEL_ID_Z_IMAGE_TURBO {
         return if is_z_image_turbo_bundle_complete(models_dir, &model.filename) {
+            ModelStatus::Installed
+        } else {
+            ModelStatus::NotInstalled
+        };
+    }
+
+    if model.id == MODEL_ID_SEEDVR2 {
+        return if is_seedvr2_bundle_complete(models_dir, &model.filename) {
             ModelStatus::Installed
         } else {
             ModelStatus::NotInstalled

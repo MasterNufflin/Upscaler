@@ -545,7 +545,15 @@ impl ZImageTurboRunner {
             let args = build_sd_cli_args(&invocation);
             tracing::debug!("Invoking {:?} {:?}", sd_bin, args);
 
-            let output = Command::new(&sd_bin).args(&args).output().map_err(|e| {
+            let mut cmd = Command::new(&sd_bin);
+            cmd.args(&args);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_NO_WINDOW);
+            }
+            let output = cmd.output().map_err(|e| {
                 UpscalerError::Diffusion(format!(
                     "Failed to launch stable-diffusion.cpp binary '{}': {e}",
                     sd_bin.display()

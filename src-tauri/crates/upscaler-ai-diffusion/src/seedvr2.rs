@@ -466,13 +466,20 @@ impl SeedVr2Orchestrator {
         let script_path = materialize_worker_script(&mdir)?;
         let endpoint = IpcEndpoint::generate_unique();
 
-        let child = Command::new(&python)
-            .arg(&script_path)
+        let mut cmd = Command::new(&python);
+        cmd.arg(&script_path)
             .arg("--endpoint")
             .arg(endpoint.as_cli_arg())
             .arg("--idle-timeout")
             .arg(self.idle_timeout_secs.to_string())
-            .stdin(Stdio::null())
+            .stdin(Stdio::null());
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .spawn()

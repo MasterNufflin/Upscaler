@@ -14,9 +14,11 @@ use tokio::io::AsyncWriteExt;
 use upscaler_core::{ModelDescriptor, Result, UpscalerError};
 
 use crate::catalog::{
-    sd_cli_binary_path, sd_cpp_release_archive_url, MODEL_ID_Z_IMAGE_TURBO,
-    Z_IMAGE_TURBO_LLM_FILENAME, Z_IMAGE_TURBO_LLM_SIZE_BYTES, Z_IMAGE_TURBO_LLM_URL,
-    Z_IMAGE_TURBO_VAE_FILENAME, Z_IMAGE_TURBO_VAE_SIZE_BYTES, Z_IMAGE_TURBO_VAE_URL,
+    is_seedvr2_bundle_complete, sd_cli_binary_path, sd_cpp_release_archive_url,
+    seedvr2_python_binary_path, seedvr2_runtime_ready_marker, uv_binary_path,
+    uv_release_archive_url, MODEL_ID_SEEDVR2, MODEL_ID_Z_IMAGE_TURBO, Z_IMAGE_TURBO_LLM_FILENAME,
+    Z_IMAGE_TURBO_LLM_SIZE_BYTES, Z_IMAGE_TURBO_LLM_URL, Z_IMAGE_TURBO_VAE_FILENAME,
+    Z_IMAGE_TURBO_VAE_SIZE_BYTES, Z_IMAGE_TURBO_VAE_URL,
 };
 
 /// Streaming progress payload emitted while downloading a model.
@@ -122,6 +124,12 @@ impl ModelDownloader {
         if model.id == MODEL_ID_Z_IMAGE_TURBO {
             return self
                 .download_z_image_turbo_bundle(model, cancel_flag, on_progress)
+                .await;
+        }
+
+        if model.id == MODEL_ID_SEEDVR2 {
+            return self
+                .download_seedvr2_bundle(model, cancel_flag, on_progress)
                 .await;
         }
 
@@ -275,6 +283,131 @@ impl ModelDownloader {
         }
 
         let final_total = completed_bytes + sd_archive_size;
+        on_progress(DownloadProgress {
+            model_id: model.id.clone(),
+            downloaded_bytes: final_total,
+            total_bytes: final_total,
+            resumed: false,
+        });
+
+        Ok(main_saved)
+    }
+
+    /// Download all components required by `SeedVR2 Photo Restore 3B (FP8)`:
+    /// 1. SeedVR2 3B FP8 safetensors weights
+    /// 2. Standalone `uv` binary (if not already present)
+    /// 3. Self-contained portable Python 3.12 venv (`models/seedvr2-venv/`) with
+    ///    `numpy`, `pillow`, `safetensors`, `torch` (and `pywin32` on Windows).
+    async fn download_seedvr2_bundle<F>(
+        &self,
+        model: &ModelDescriptor,
+        cancel_flag: Option<Arc<AtomicBool>>,
+        mut on_progress: F,
+    ) -> Result<PathBuf>
+    where
+        F: FnMut(DownloadProgress) + Send,
+    {
+        let uv_archive = uv_release_archive_url();
+        let uv_archive_size = uv_archive.map(|(_, _, sz)| sz).unwrap_or(0);
+        // Reserve ~350 MB in progress reporting for the portable Python + wheel setup phase.
+        const RUNTIME_SETUP_ESTIMATE: u64 = 350 * 1024 * 1024;
+        let total_bundle_bytes = model.size_bytes + uv_archive_size + RUNTIME_SETUP_ESTIMATE;
+
+        let mut completed_bytes: u64 = 0;
+
+        // 1. Main SeedVR2 3B FP8 weights
+        let main_path = self.models_dir.join(&model.filename);
+        let main_saved = self
+            .download_single_file(
+                &model.id,
+                &model.download_url,
+                &main_path,
+                &model.sha256,
+                model.size_bytes,
+                cancel_flag.clone(),
+                &mut |p| {
+                    on_progress(DownloadProgress {
+                        model_id: model.id.clone(),
+                        downloaded_bytes: completed_bytes + p.downloaded_bytes,
+                        total_bytes: total_bundle_bytes.max(completed_bytes + p.total_bytes),
+                        resumed: p.resumed,
+                    });
+                },
+            )
+            .await?;
+        completed_bytes += tokio::fs::metadata(&main_saved)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(model.size_bytes);
+
+        if is_seedvr2_bundle_complete(&self.models_dir, &model.filename) {
+            on_progress(DownloadProgress {
+                model_id: model.id.clone(),
+                downloaded_bytes: total_bundle_bytes,
+                total_bytes: total_bundle_bytes,
+                resumed: false,
+            });
+            return Ok(main_saved);
+        }
+
+        // 2. Download & extract `uv` if not already installed in `models/bin/`
+        let uv_bin = uv_binary_path(&self.models_dir);
+        if !uv_bin.is_file() {
+            if let Some((archive_url, archive_name, archive_est)) = uv_archive {
+                let archive_path = self.models_dir.join(archive_name);
+                self.download_single_file(
+                    &model.id,
+                    archive_url,
+                    &archive_path,
+                    "",
+                    archive_est,
+                    cancel_flag.clone(),
+                    &mut |p| {
+                        on_progress(DownloadProgress {
+                            model_id: model.id.clone(),
+                            downloaded_bytes: completed_bytes + p.downloaded_bytes,
+                            total_bytes: total_bundle_bytes.max(completed_bytes + p.total_bytes),
+                            resumed: p.resumed,
+                        });
+                    },
+                )
+                .await?;
+
+                let bin_dir = self.models_dir.join("bin");
+                let archive_for_extract = archive_path.clone();
+                let bin_for_extract = bin_dir.clone();
+                tokio::task::spawn_blocking(move || {
+                    extract_uv_archive(&archive_for_extract, &bin_for_extract)
+                })
+                .await
+                .map_err(|e| UpscalerError::Download(format!("uv extraction panicked: {e}")))??;
+
+                let _ = tokio::fs::remove_file(&archive_path).await;
+            }
+        }
+        completed_bytes += uv_archive_size;
+
+        if let Some(ref flag) = cancel_flag {
+            if flag.load(Ordering::Relaxed) {
+                return Err(UpscalerError::Cancelled);
+            }
+        }
+
+        // Emit progress while bootstrapping portable Python 3.12 + PyTorch dependencies
+        on_progress(DownloadProgress {
+            model_id: model.id.clone(),
+            downloaded_bytes: completed_bytes + (RUNTIME_SETUP_ESTIMATE / 4),
+            total_bytes: total_bundle_bytes.max(completed_bytes + RUNTIME_SETUP_ESTIMATE),
+            resumed: false,
+        });
+
+        // 3. Bootstrap `models/seedvr2-venv/` using `uv`
+        let models_dir_clone = self.models_dir.clone();
+        tokio::task::spawn_blocking(move || bootstrap_seedvr2_venv(&models_dir_clone))
+            .await
+            .map_err(|e| UpscalerError::Download(format!("SeedVR2 runtime setup panicked: {e}")))??;
+
+        let final_total = completed_bytes + RUNTIME_SETUP_ESTIMATE;
         on_progress(DownloadProgress {
             model_id: model.id.clone(),
             downloaded_bytes: final_total,
@@ -495,8 +628,231 @@ impl ModelDownloader {
                 let _ = std::fs::remove_dir_all(&bin_dir);
             }
         }
+
+        if model.id == MODEL_ID_SEEDVR2 {
+            for dir_name in ["seedvr2-venv", "seedvr2-python"] {
+                let d = self.models_dir.join(dir_name);
+                if d.is_dir() {
+                    let _ = std::fs::remove_dir_all(&d);
+                }
+            }
+            for extra in ["uv-runtime.zip", "uv-runtime.tar.gz"] {
+                let p = self.models_dir.join(extra);
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
         Ok(())
     }
+}
+
+/// Helper to create a `std::process::Command` that does not flash a console window on Windows.
+fn quiet_command(program: &Path) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
+/// Extract the downloaded `uv` binary archive (`.zip` on Windows, `.tar.gz` on macOS/Linux)
+/// into `bin_dir`.
+fn extract_uv_archive(archive_path: &Path, bin_dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(bin_dir)?;
+    let name = archive_path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if name.ends_with(".zip") {
+        let file = File::open(archive_path)?;
+        let mut archive = zip::ZipArchive::new(file)
+            .map_err(|e| UpscalerError::Download(format!("Invalid uv zip archive: {e}")))?;
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| {
+                UpscalerError::Download(format!("Failed to read uv zip entry {i}: {e}"))
+            })?;
+            if entry.is_dir() {
+                continue;
+            }
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let Some(file_name) = enclosed.file_name() else {
+                continue;
+            };
+            let fname = file_name.to_string_lossy();
+            if fname == "uv.exe" || fname == "uv" {
+                let out_path = bin_dir.join(file_name);
+                let mut out_file = File::create(&out_path)?;
+                std::io::copy(&mut entry, &mut out_file)?;
+            }
+        }
+        return Ok(());
+    }
+
+    // macOS / Linux `.tar.gz` archive: extract `uv` using system `tar`.
+    let tmp_extract = bin_dir.join(".uv-extract-tmp");
+    let _ = std::fs::remove_dir_all(&tmp_extract);
+    std::fs::create_dir_all(&tmp_extract)?;
+
+    let status = std::process::Command::new("tar")
+        .args(["-xzf"])
+        .arg(archive_path)
+        .arg("-C")
+        .arg(&tmp_extract)
+        .status()
+        .map_err(|e| UpscalerError::Download(format!("Failed to launch tar for uv archive: {e}")))?;
+    if !status.success() {
+        let _ = std::fs::remove_dir_all(&tmp_extract);
+        return Err(UpscalerError::Download(format!(
+            "tar failed extracting uv archive (exit {:?})",
+            status.code()
+        )));
+    }
+
+    // Locate extracted `uv` binary inside the top-level directory (e.g., `uv-aarch64-apple-darwin/uv`).
+    let mut found = None;
+    for entry in std::fs::read_dir(&tmp_extract)? {
+        let p = entry?.path();
+        if p.is_file() && p.file_name().is_some_and(|n| n == "uv") {
+            found = Some(p);
+            break;
+        }
+        if p.is_dir() {
+            let nested = p.join("uv");
+            if nested.is_file() {
+                found = Some(nested);
+                break;
+            }
+        }
+    }
+
+    let uv_src = found.ok_or_else(|| {
+        UpscalerError::Download("Extracted uv archive did not contain 'uv' binary".into())
+    })?;
+    let uv_dst = bin_dir.join("uv");
+    std::fs::copy(&uv_src, &uv_dst)?;
+    let _ = std::fs::remove_dir_all(&tmp_extract);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(&uv_dst)?.permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&uv_dst, perms)?;
+    }
+
+    Ok(())
+}
+
+/// Create `models/seedvr2-venv/` using standalone `uv` (downloading portable Python 3.12 into
+/// `models/seedvr2-python/`) and install `numpy`, `pillow`, `safetensors`, `torch` (plus `pywin32`
+/// on Windows).
+fn bootstrap_seedvr2_venv(models_dir: &Path) -> Result<()> {
+    let uv_bin = uv_binary_path(models_dir);
+    if !uv_bin.is_file() {
+        return Err(UpscalerError::Download(format!(
+            "uv runtime bootstrapper not found at '{}'",
+            uv_bin.display()
+        )));
+    }
+
+    let venv_dir = models_dir.join("seedvr2-venv");
+    let python_install_dir = models_dir.join("seedvr2-python");
+    std::fs::create_dir_all(&python_install_dir)?;
+
+    let venv_out = quiet_command(&uv_bin)
+        .args(["venv", "--python", "3.12", "--clear"])
+        .arg(&venv_dir)
+        .env("UV_PYTHON_INSTALL_DIR", &python_install_dir)
+        .output()
+        .map_err(|e| UpscalerError::Download(format!("Failed to run uv venv: {e}")))?;
+
+    if !venv_out.status.success() {
+        let stderr = String::from_utf8_lossy(&venv_out.stderr);
+        let stdout = String::from_utf8_lossy(&venv_out.stdout);
+        return Err(UpscalerError::Download(format!(
+            "uv venv failed (exit {:?}): {} {}",
+            venv_out.status.code(),
+            stderr.trim(),
+            stdout.trim()
+        )));
+    }
+
+    let venv_python = seedvr2_python_binary_path(models_dir);
+    if !venv_python.is_file() {
+        return Err(UpscalerError::Download(format!(
+            "SeedVR2 venv created but python interpreter missing at '{}'",
+            venv_python.display()
+        )));
+    }
+
+    #[cfg(target_os = "windows")]
+    let base_pkgs: &[&str] = &["numpy", "pillow", "safetensors", "pywin32", "torch"];
+    #[cfg(not(target_os = "windows"))]
+    let base_pkgs: &[&str] = &["numpy", "pillow", "safetensors", "torch"];
+
+    #[cfg(target_os = "windows")]
+    let use_cuda_index = quiet_command(Path::new("nvidia-smi"))
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    #[cfg(not(target_os = "windows"))]
+    let use_cuda_index = false;
+
+    let mut install_ok = false;
+    if use_cuda_index {
+        let cuda_out = quiet_command(&uv_bin)
+            .args(["pip", "install", "--python"])
+            .arg(&venv_python)
+            .args([
+                "--index-url",
+                "https://download.pytorch.org/whl/cu124",
+                "--extra-index-url",
+                "https://pypi.org/simple",
+                "--index-strategy",
+                "unsafe-best-match",
+            ])
+            .args(base_pkgs)
+            .env("UV_PYTHON_INSTALL_DIR", &python_install_dir)
+            .output();
+        if let Ok(out) = cuda_out {
+            if out.status.success() {
+                install_ok = true;
+            }
+        }
+    }
+
+    if !install_ok {
+        let pip_out = quiet_command(&uv_bin)
+            .args(["pip", "install", "--python"])
+            .arg(&venv_python)
+            .args(base_pkgs)
+            .env("UV_PYTHON_INSTALL_DIR", &python_install_dir)
+            .output()
+            .map_err(|e| UpscalerError::Download(format!("Failed to run uv pip install: {e}")))?;
+
+        if !pip_out.status.success() {
+            let stderr = String::from_utf8_lossy(&pip_out.stderr);
+            let stdout = String::from_utf8_lossy(&pip_out.stdout);
+            return Err(UpscalerError::Download(format!(
+                "SeedVR2 dependency install failed (exit {:?}): {} {}",
+                pip_out.status.code(),
+                stderr.trim(),
+                stdout.trim()
+            )));
+        }
+    }
+
+    let marker = seedvr2_runtime_ready_marker(models_dir);
+    std::fs::write(&marker, b"ready\n")?;
+    Ok(())
 }
 
 /// Extract a downloaded `stable-diffusion.cpp` release zip into `bin_dir` (flattening top-level
