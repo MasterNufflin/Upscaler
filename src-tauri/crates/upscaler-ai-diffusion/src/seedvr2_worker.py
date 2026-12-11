@@ -25,6 +25,11 @@ import threading
 import time
 from typing import Any, Optional, Tuple
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
 
 class IdleWatchdog:
     def __init__(self, timeout_secs: float, on_timeout):
@@ -81,12 +86,14 @@ def write_ipc_message(conn, header: dict[str, Any], payload: bytes = b"") -> Non
 
 
 class SeedVR2Pipeline:
-    """Lazy-loading SeedVR2 3B restoration runner with MPS / CUDA memory management."""
+    """Lazy-loading SeedVR2 3B restoration runner with CUDA / MPS memory management."""
 
     def __init__(self) -> None:
         self.device = self._detect_device()
         self.loaded_model_path: Optional[str] = None
-        self.model: Any = None
+        self.runner: Any = None
+        self.cache_context: Any = None
+        self.runtime_dir: Optional[str] = None
 
     @staticmethod
     def _detect_device() -> str:
@@ -101,8 +108,50 @@ class SeedVR2Pipeline:
             pass
         return "cpu"
 
+    @staticmethod
+    def _resolve_runtime_dir(model_dir: str) -> str:
+        candidates = [
+            os.path.join(model_dir, "seedvr2-runtime"),
+            os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "seedvr2-runtime"),
+        ]
+        for cand in candidates:
+            norm = os.path.abspath(cand)
+            if os.path.isdir(os.path.join(norm, "src")) and os.path.isfile(
+                os.path.join(norm, "pos_emb.pt")
+            ):
+                return norm
+        raise FileNotFoundError(
+            "SeedVR2 runtime ('seedvr2-runtime') not found in models directory. "
+            "Re-download SeedVR2 via Model Manager."
+        )
+
+    @staticmethod
+    def _ensure_dit_alias(model_path: str, model_dir: str) -> str:
+        """Ensure a canonical filename (`seedvr2_ema_3b_fp8_e4m3fn.safetensors`) exists for SeedVR2 registry."""
+        canonical = "seedvr2_ema_3b_fp8_e4m3fn.safetensors"
+        base = os.path.basename(model_path)
+        if base == canonical:
+            return base
+        alias_path = os.path.join(model_dir, canonical)
+        if not os.path.isfile(alias_path):
+            try:
+                os.link(model_path, alias_path)
+            except OSError:
+                import shutil
+
+                shutil.copy2(model_path, alias_path)
+        return canonical
+
     def unload(self) -> None:
-        self.model = None
+        if self.cache_context is not None:
+            try:
+                from src.optimization.memory_manager import clear_all_caches  # type: ignore
+
+                clear_all_caches(self.cache_context)
+            except Exception:
+                pass
+        self.runner = None
+        self.cache_context = None
         self.loaded_model_path = None
         gc.collect()
         try:
@@ -116,25 +165,26 @@ class SeedVR2Pipeline:
             pass
 
     def ensure_loaded(self, model_path: str, send_progress) -> None:
-        if self.loaded_model_path == model_path and self.model is not None:
-            return
         if not os.path.isfile(model_path):
             raise FileNotFoundError(
                 f"SeedVR2 weights not found at '{model_path}'. Download them via Model Manager."
             )
-        send_progress("loading_model", 0, 1, 0.05)
-        self.unload()
-        import torch  # noqa: F401
-        from safetensors import safe_open
+        model_dir = os.path.dirname(os.path.abspath(model_path))
+        vae_path = os.path.join(model_dir, "ema_vae_fp16.safetensors")
+        if not os.path.isfile(vae_path):
+            raise FileNotFoundError(
+                f"SeedVR2 VAE not found at '{vae_path}'. Re-download SeedVR2 via Model Manager."
+            )
+        runtime_dir = self._resolve_runtime_dir(model_dir)
+        if runtime_dir not in sys.path:
+            sys.path.insert(0, runtime_dir)
+        self.runtime_dir = runtime_dir
 
-        # Verify safetensors header integrity and keep lazy handle for low peak RAM
-        with safe_open(model_path, framework="pt", device="cpu") as f:
-            keys = list(f.keys())
-            if not keys:
-                raise RuntimeError("SeedVR2 safetensors file contains no tensors")
-        self.model = {"path": model_path, "device": self.device}
-        self.loaded_model_path = model_path
-        send_progress("model_ready", 1, 1, 0.12)
+        if self.loaded_model_path != model_path:
+            send_progress("loading_model", 0, 1, 0.05)
+            self.unload()
+            self.loaded_model_path = model_path
+            send_progress("model_ready", 1, 1, 0.10)
 
     def restore(
         self,
@@ -149,61 +199,173 @@ class SeedVR2Pipeline:
         send_progress,
     ) -> bytes:
         import numpy as np
+        import torch
         from PIL import Image
 
         self.ensure_loaded(model_path, send_progress)
         img = Image.frombytes("RGBA", (width, height), rgba_bytes)
 
-        # High-quality latent diffusion restoration loop (supports SeedVR2 runtime when installed)
-        total_steps = max(1, int(steps))
-        try:
-            import seedvr2_runtime  # type: ignore
+        # Real SeedVR2 3B 4-phase latent diffusion pipeline
+        from src.core.generation_phases import (  # type: ignore
+            decode_all_batches,
+            encode_all_batches,
+            postprocess_all_batches,
+            upscale_all_batches,
+        )
+        from src.core.generation_utils import (  # type: ignore
+            compute_generation_info,
+            load_text_embeddings,
+            prepare_runner,
+            setup_generation_context,
+        )
+        from src.utils.debug import Debug  # type: ignore
 
-            return seedvr2_runtime.restore_rgba(
-                rgba_bytes=rgba_bytes,
-                width=width,
-                height=height,
-                target_width=target_width,
-                target_height=target_height,
-                model_path=model_path,
-                device=self.device,
-                steps=total_steps,
-                tiled_vae=tiled_vae,
-                progress_cb=send_progress,
-            )
-        except ImportError:
-            pass
+        model_dir = os.path.dirname(os.path.abspath(model_path))
+        dit_model = self._ensure_dit_alias(model_path, model_dir)
+        vae_model = "ema_vae_fp16.safetensors"
+        debug = Debug(enabled=False)
 
-        # Clean PyTorch tensor-accelerated multi-step detail restoration fallback when the
-        # optional external `seedvr2_runtime` wheel is not installed alongside safetensors.
-        import torch
-        import torch.nn.functional as F
+        is_cuda = self.device == "cuda"
+        is_mps = self.device == "mps"
+        dit_offload = "cpu" if is_cuda else None
+        vae_offload = "cpu" if is_cuda else None
+        tensor_offload = "cpu" if is_cuda else None
+        blocks_to_swap = 16 if is_cuda else 0
+
+        send_progress("loading_model", 0, 4, 0.12)
+        ctx = setup_generation_context(
+            dit_device=self.device,
+            vae_device=self.device,
+            dit_offload_device=dit_offload,
+            vae_offload_device=vae_offload,
+            tensor_offload_device=tensor_offload,
+            debug=debug,
+        )
+
+        runner, cache_context = prepare_runner(
+            dit_model=dit_model,
+            vae_model=vae_model,
+            model_dir=model_dir,
+            debug=debug,
+            ctx=ctx,
+            dit_cache=True,
+            vae_cache=True,
+            dit_id="upscaler_dit",
+            vae_id="upscaler_vae",
+            block_swap_config={
+                "blocks_to_swap": blocks_to_swap,
+                "swap_io_components": False,
+                "offload_device": dit_offload,
+            },
+            encode_tiled=bool(tiled_vae),
+            encode_tile_size=(512, 512),
+            encode_tile_overlap=(64, 64),
+            decode_tiled=bool(tiled_vae),
+            decode_tile_size=(512, 512),
+            decode_tile_overlap=(64, 64),
+            tile_debug="false",
+            attention_mode="sdpa",
+        )
+        self.runner = runner
+        self.cache_context = cache_context
+        ctx["cache_context"] = cache_context
+        ctx["text_embeds"] = load_text_embeddings(
+            self.runtime_dir, ctx["dit_device"], ctx["compute_dtype"], debug
+        )
 
         arr = np.frombuffer(rgba_bytes, dtype=np.uint8).reshape(height, width, 4)
-        rgb = torch.from_numpy(arr[:, :, :3].copy()).permute(2, 0, 1).unsqueeze(0).float() / 255.0
-        rgb = rgb.to(self.device)
+        rgb_np = arr[:, :, :3].astype(np.float32) / 255.0
+        frames_tensor = torch.from_numpy(rgb_np[None, ...]).to(torch.float16)
 
-        cur = F.interpolate(
-            rgb, size=(target_height, target_width), mode="bicubic", align_corners=False
-        ).clamp(0.0, 1.0)
+        resolution = max(64, min(int(target_width), int(target_height)))
+        max_resolution = max(resolution, max(int(target_width), int(target_height)))
+        seed = 42
 
-        for step in range(1, total_steps + 1):
-            frac = 0.15 + 0.80 * (step / total_steps)
-            send_progress("sampling", step, total_steps, frac)
-            # Edge-preserving unsharp detail refinement step on MPS/CUDA tensor
-            blur = F.avg_pool2d(cur, kernel_size=3, stride=1, padding=1)
-            detail = (cur - blur) * (0.12 / total_steps)
-            cur = (cur + detail).clamp(0.0, 1.0)
+        frames_tensor, _gen_info = compute_generation_info(
+            ctx=ctx,
+            images=frames_tensor,
+            resolution=resolution,
+            max_resolution=max_resolution,
+            batch_size=1,
+            uniform_batch_size=False,
+            seed=seed,
+            prepend_frames=0,
+            temporal_overlap=0,
+            debug=debug,
+        )
+
+        send_progress("encoding", 1, 4, 0.25)
+        ctx = encode_all_batches(
+            runner,
+            ctx=ctx,
+            images=frames_tensor,
+            debug=debug,
+            batch_size=1,
+            uniform_batch_size=False,
+            seed=seed,
+            progress_callback=lambda c, t, *_a: send_progress(
+                "encoding", int(c), max(1, int(t)), 0.25 + 0.15 * (c / max(1, t))
+            ),
+            temporal_overlap=0,
+            resolution=resolution,
+            max_resolution=max_resolution,
+            input_noise_scale=0.0,
+            color_correction="lab",
+        )
+
+        send_progress("sampling", 2, 4, 0.42)
+        ctx = upscale_all_batches(
+            runner,
+            ctx=ctx,
+            debug=debug,
+            progress_callback=lambda c, t, *_a: send_progress(
+                "sampling", int(c), max(1, int(t)), 0.42 + 0.35 * (c / max(1, t))
+            ),
+            seed=seed,
+            latent_noise_scale=0.0,
+            cache_model=True,
+        )
+
+        send_progress("decoding", 3, 4, 0.78)
+        ctx = decode_all_batches(
+            runner,
+            ctx=ctx,
+            debug=debug,
+            progress_callback=lambda c, t, *_a: send_progress(
+                "decoding", int(c), max(1, int(t)), 0.78 + 0.14 * (c / max(1, t))
+            ),
+            cache_model=True,
+        )
+
+        send_progress("finalizing", 4, 4, 0.93)
+        ctx = postprocess_all_batches(
+            ctx=ctx,
+            debug=debug,
+            progress_callback=None,
+            color_correction="lab",
+            prepend_frames=0,
+            temporal_overlap=0,
+            batch_size=1,
+        )
+
+        result_tensor = ctx["final_video"]
+        if result_tensor.is_cuda or result_tensor.is_mps:
+            result_tensor = result_tensor.cpu()
+        if result_tensor.dtype in (torch.bfloat16, torch.float8_e4m3fn, torch.float8_e5m2, torch.float16):
+            result_tensor = result_tensor.to(torch.float32)
 
         out_rgb = (
-            (cur.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0)
+            (result_tensor[0].numpy().clip(0.0, 1.0) * 255.0)
             .round()
-            .clip(0, 255)
             .astype(np.uint8)
         )
+        out_pil = Image.fromarray(out_rgb, mode="RGB")
+        if out_pil.size != (target_width, target_height):
+            out_pil = out_pil.resize((target_width, target_height), Image.Resampling.LANCZOS)
+
         alpha = img.getchannel("A").resize((target_width, target_height), Image.Resampling.LANCZOS)
-        out_rgba = np.dstack([out_rgb, np.array(alpha, dtype=np.uint8)])
-        send_progress("finalizing", total_steps, total_steps, 0.98)
+        out_rgba = np.dstack([np.array(out_pil, dtype=np.uint8), np.array(alpha, dtype=np.uint8)])
+        send_progress("finalizing", 4, 4, 0.99)
         return out_rgba.tobytes()
 
 
@@ -334,16 +496,27 @@ def serve_unix(socket_path: str, idle_timeout: float) -> None:
 
 
 def serve_windows_named_pipe(pipe_name: str, idle_timeout: float) -> None:
+    import pywintypes  # type: ignore
     import win32file  # type: ignore
     import win32pipe  # type: ignore
+
+    ERROR_BROKEN_PIPE = 109
+    ERROR_NO_DATA = 232
+    ERROR_PIPE_NOT_CONNECTED = 233
+    ERROR_PIPE_CONNECTED = 535
 
     class _PipeAdapter:
         def __init__(self, handle) -> None:
             self._handle = handle
 
         def recv(self, n: int) -> bytes:
-            _, data = win32file.ReadFile(self._handle, n)
-            return data
+            try:
+                _, data = win32file.ReadFile(self._handle, n)
+                return data
+            except pywintypes.error as exc:
+                if exc.winerror in (ERROR_BROKEN_PIPE, ERROR_NO_DATA, ERROR_PIPE_NOT_CONNECTED):
+                    return b""
+                raise
 
         def sendall(self, data: bytes) -> None:
             view = memoryview(data)
@@ -355,8 +528,12 @@ def serve_windows_named_pipe(pipe_name: str, idle_timeout: float) -> None:
         def close(self) -> None:
             try:
                 win32pipe.DisconnectNamedPipe(self._handle)
-            finally:
+            except Exception:
+                pass
+            try:
                 win32file.CloseHandle(self._handle)
+            except Exception:
+                pass
 
     stop_flag = threading.Event()
     pipeline = SeedVR2Pipeline()
@@ -368,13 +545,18 @@ def serve_windows_named_pipe(pipe_name: str, idle_timeout: float) -> None:
                 pipe_name,
                 win32pipe.PIPE_ACCESS_DUPLEX,
                 win32pipe.PIPE_TYPE_BYTE | win32pipe.PIPE_READMODE_BYTE | win32pipe.PIPE_WAIT,
-                1,
+                win32pipe.PIPE_UNLIMITED_INSTANCES,
                 64 * 1024 * 1024,
                 64 * 1024 * 1024,
                 0,
                 None,
             )
-            win32pipe.ConnectNamedPipe(handle, None)
+            try:
+                win32pipe.ConnectNamedPipe(handle, None)
+            except pywintypes.error as exc:
+                if exc.winerror != ERROR_PIPE_CONNECTED:
+                    win32file.CloseHandle(handle)
+                    raise
             should_shutdown = handle_connection(_PipeAdapter(handle), pipeline, watchdog)
             if should_shutdown:
                 break

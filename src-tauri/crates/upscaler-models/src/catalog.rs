@@ -10,6 +10,12 @@ pub const MODEL_ID_BSRGAN: &str = "bsrgan-x4-fp16";
 pub const MODEL_ID_SWINIR: &str = "swinir-m-x4-fp16";
 pub const MODEL_ID_Z_IMAGE_TURBO: &str = "z-image-turbo-2k-gguf";
 pub const MODEL_ID_SEEDVR2: &str = "seedvr2-3b-fp8";
+pub const SEEDVR2_VAE_FILENAME: &str = "ema_vae_fp16.safetensors";
+pub const SEEDVR2_VAE_URL: &str =
+    "https://huggingface.co/numz/SeedVR2_comfyUI/resolve/main/ema_vae_fp16.safetensors";
+pub const SEEDVR2_VAE_ESTIMATED_BYTES: u64 = 502_000_000;
+pub const SEEDVR2_RUNTIME_ZIP_URL: &str =
+    "https://github.com/numz/ComfyUI-SeedVR2_VideoUpscaler/archive/refs/heads/main.zip";
 pub const MODEL_ID_NVIDIA_CUDA_WIN: &str = "nvidia-cuda-tensorrt-win";
 
 /// Companion weights and runtime archive required by `z-image-turbo-2k-gguf`.
@@ -136,16 +142,23 @@ pub fn seedvr2_runtime_ready_marker(models_dir: &Path) -> PathBuf {
     models_dir.join("seedvr2-venv").join(".upscaler-ready")
 }
 
-/// Check whether SeedVR2 weights AND its isolated portable Python runtime are installed.
+/// Check whether SeedVR2 weights, VAE, runtime code, AND isolated portable Python runtime are installed.
 pub fn is_seedvr2_bundle_complete(models_dir: &Path, main_filename: &str) -> bool {
     let weights = models_dir.join(main_filename);
     let weights_ok = weights.is_file()
         && std::fs::metadata(&weights)
             .map(|m| m.len() > 0)
             .unwrap_or(false);
+    let vae = models_dir.join(SEEDVR2_VAE_FILENAME);
+    let vae_ok = vae.is_file()
+        && std::fs::metadata(&vae)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+    let runtime_ok = models_dir.join("seedvr2-runtime").join("src").is_dir()
+        && models_dir.join("seedvr2-runtime").join("pos_emb.pt").is_file();
     let python_ok = seedvr2_python_binary_path(models_dir).is_file();
     let ready_ok = seedvr2_runtime_ready_marker(models_dir).is_file();
-    weights_ok && python_ok && ready_ok
+    weights_ok && vae_ok && runtime_ok && python_ok && ready_ok
 }
 
 /// Cross-platform model storage directory:

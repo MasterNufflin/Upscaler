@@ -472,6 +472,8 @@ impl SeedVr2Orchestrator {
             .arg(endpoint.as_cli_arg())
             .arg("--idle-timeout")
             .arg(self.idle_timeout_secs.to_string())
+            .env("PYTHONIOENCODING", "utf-8")
+            .env("PYTHONUTF8", "1")
             .stdin(Stdio::null());
         #[cfg(target_os = "windows")]
         {
@@ -593,14 +595,29 @@ async fn connect_stream(endpoint: &IpcEndpoint) -> Result<tokio::net::UnixStream
 async fn connect_stream(
     endpoint: &IpcEndpoint,
 ) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    const ERROR_FILE_NOT_FOUND: i32 = 2;
+    const ERROR_PIPE_BUSY: i32 = 231;
     let IpcEndpoint::NamedPipe(name) = endpoint;
-    tokio::net::windows::named_pipe::ClientOptions::new()
-        .open(name)
-        .map_err(|e| {
-            UpscalerError::Diffusion(format!(
-                "Failed to connect to SeedVR2 Named Pipe '{name}': {e}"
-            ))
-        })
+    let started = Instant::now();
+    let busy_deadline = started + Duration::from_secs(5);
+    let not_found_deadline = started + Duration::from_secs(1);
+    loop {
+        match tokio::net::windows::named_pipe::ClientOptions::new().open(name) {
+            Ok(client) => return Ok(client),
+            Err(e)
+                if (e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < busy_deadline)
+                    || (e.raw_os_error() == Some(ERROR_FILE_NOT_FOUND)
+                        && Instant::now() < not_found_deadline) =>
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(e) => {
+                return Err(UpscalerError::Diffusion(format!(
+                    "Failed to connect to SeedVR2 Named Pipe '{name}': {e}"
+                )));
+            }
+        }
+    }
 }
 
 async fn ping_endpoint(endpoint: &IpcEndpoint) -> Result<()> {

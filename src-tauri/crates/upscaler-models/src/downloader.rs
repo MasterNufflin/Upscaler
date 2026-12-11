@@ -16,7 +16,8 @@ use upscaler_core::{ModelDescriptor, Result, UpscalerError};
 use crate::catalog::{
     is_seedvr2_bundle_complete, sd_cli_binary_path, sd_cpp_release_archive_url,
     seedvr2_python_binary_path, seedvr2_runtime_ready_marker, uv_binary_path,
-    uv_release_archive_url, MODEL_ID_SEEDVR2, MODEL_ID_Z_IMAGE_TURBO, Z_IMAGE_TURBO_LLM_FILENAME,
+    uv_release_archive_url, MODEL_ID_SEEDVR2, MODEL_ID_Z_IMAGE_TURBO, SEEDVR2_RUNTIME_ZIP_URL,
+    SEEDVR2_VAE_ESTIMATED_BYTES, SEEDVR2_VAE_FILENAME, SEEDVR2_VAE_URL, Z_IMAGE_TURBO_LLM_FILENAME,
     Z_IMAGE_TURBO_LLM_SIZE_BYTES, Z_IMAGE_TURBO_LLM_URL, Z_IMAGE_TURBO_VAE_FILENAME,
     Z_IMAGE_TURBO_VAE_SIZE_BYTES, Z_IMAGE_TURBO_VAE_URL,
 };
@@ -309,9 +310,14 @@ impl ModelDownloader {
     {
         let uv_archive = uv_release_archive_url();
         let uv_archive_size = uv_archive.map(|(_, _, sz)| sz).unwrap_or(0);
-        // Reserve ~350 MB in progress reporting for the portable Python + wheel setup phase.
-        const RUNTIME_SETUP_ESTIMATE: u64 = 350 * 1024 * 1024;
-        let total_bundle_bytes = model.size_bytes + uv_archive_size + RUNTIME_SETUP_ESTIMATE;
+        // Reserve ~450 MB in progress reporting for the portable Python + CUDA/MPS wheel setup phase.
+        const RUNTIME_SETUP_ESTIMATE: u64 = 450 * 1024 * 1024;
+        const RUNTIME_REPO_ESTIMATE: u64 = 6 * 1024 * 1024;
+        let total_bundle_bytes = model.size_bytes
+            + SEEDVR2_VAE_ESTIMATED_BYTES
+            + RUNTIME_REPO_ESTIMATE
+            + uv_archive_size
+            + RUNTIME_SETUP_ESTIMATE;
 
         let mut completed_bytes: u64 = 0;
 
@@ -339,6 +345,64 @@ impl ModelDownloader {
             .await
             .map(|m| m.len())
             .unwrap_or(model.size_bytes);
+
+        // 1b. SeedVR2 EMA VAE (ema_vae_fp16.safetensors)
+        let vae_path = self.models_dir.join(SEEDVR2_VAE_FILENAME);
+        let vae_saved = self
+            .download_single_file(
+                &model.id,
+                SEEDVR2_VAE_URL,
+                &vae_path,
+                "",
+                SEEDVR2_VAE_ESTIMATED_BYTES,
+                cancel_flag.clone(),
+                &mut |p| {
+                    on_progress(DownloadProgress {
+                        model_id: model.id.clone(),
+                        downloaded_bytes: completed_bytes + p.downloaded_bytes,
+                        total_bytes: total_bundle_bytes.max(completed_bytes + p.total_bytes),
+                        resumed: p.resumed,
+                    });
+                },
+            )
+            .await?;
+        completed_bytes += tokio::fs::metadata(&vae_saved)
+            .await
+            .map(|m| m.len())
+            .unwrap_or(SEEDVR2_VAE_ESTIMATED_BYTES);
+
+        // 1c. SeedVR2 inference runtime (src/, configs_3b/, pos_emb.pt, neg_emb.pt)
+        let runtime_dir = self.models_dir.join("seedvr2-runtime");
+        if !runtime_dir.join("src").is_dir() || !runtime_dir.join("pos_emb.pt").is_file() {
+            let runtime_zip = self.models_dir.join("seedvr2-runtime.zip");
+            self.download_single_file(
+                &model.id,
+                SEEDVR2_RUNTIME_ZIP_URL,
+                &runtime_zip,
+                "",
+                RUNTIME_REPO_ESTIMATE,
+                cancel_flag.clone(),
+                &mut |p| {
+                    on_progress(DownloadProgress {
+                        model_id: model.id.clone(),
+                        downloaded_bytes: completed_bytes + p.downloaded_bytes,
+                        total_bytes: total_bundle_bytes.max(completed_bytes + p.total_bytes),
+                        resumed: p.resumed,
+                    });
+                },
+            )
+            .await?;
+
+            let zip_for_extract = runtime_zip.clone();
+            let dir_for_extract = runtime_dir.clone();
+            tokio::task::spawn_blocking(move || {
+                extract_seedvr2_runtime_archive(&zip_for_extract, &dir_for_extract)
+            })
+            .await
+            .map_err(|e| UpscalerError::Download(format!("SeedVR2 runtime extract panicked: {e}")))??;
+            let _ = tokio::fs::remove_file(&runtime_zip).await;
+        }
+        completed_bytes += RUNTIME_REPO_ESTIMATE;
 
         if is_seedvr2_bundle_complete(&self.models_dir, &model.filename) {
             on_progress(DownloadProgress {
@@ -630,13 +694,19 @@ impl ModelDownloader {
         }
 
         if model.id == MODEL_ID_SEEDVR2 {
-            for dir_name in ["seedvr2-venv", "seedvr2-python"] {
+            for dir_name in ["seedvr2-venv", "seedvr2-python", "seedvr2-runtime"] {
                 let d = self.models_dir.join(dir_name);
                 if d.is_dir() {
                     let _ = std::fs::remove_dir_all(&d);
                 }
             }
-            for extra in ["uv-runtime.zip", "uv-runtime.tar.gz"] {
+            for extra in [
+                "uv-runtime.zip",
+                "uv-runtime.tar.gz",
+                "seedvr2-runtime.zip",
+                SEEDVR2_VAE_FILENAME,
+                "seedvr2_ema_3b_fp8_e4m3fn.safetensors",
+            ] {
                 let p = self.models_dir.join(extra);
                 if p.exists() {
                     let _ = std::fs::remove_file(&p);
@@ -794,9 +864,34 @@ fn bootstrap_seedvr2_venv(models_dir: &Path) -> Result<()> {
     }
 
     #[cfg(target_os = "windows")]
-    let base_pkgs: &[&str] = &["numpy", "pillow", "safetensors", "pywin32", "torch"];
+    let runtime_pkgs: &[&str] = &[
+        "numpy",
+        "pillow",
+        "safetensors",
+        "pywin32",
+        "einops",
+        "omegaconf>=2.3.0",
+        "diffusers>=0.33.1",
+        "peft>=0.17.0",
+        "rotary_embedding_torch>=0.5.3",
+        "opencv-python-headless",
+        "tqdm",
+        "psutil",
+    ];
     #[cfg(not(target_os = "windows"))]
-    let base_pkgs: &[&str] = &["numpy", "pillow", "safetensors", "torch"];
+    let runtime_pkgs: &[&str] = &[
+        "numpy",
+        "pillow",
+        "safetensors",
+        "einops",
+        "omegaconf>=2.3.0",
+        "diffusers>=0.33.1",
+        "peft>=0.17.0",
+        "rotary_embedding_torch>=0.5.3",
+        "opencv-python-headless",
+        "tqdm",
+        "psutil",
+    ];
 
     #[cfg(target_os = "windows")]
     let use_cuda_index = quiet_command(Path::new("nvidia-smi"))
@@ -806,7 +901,9 @@ fn bootstrap_seedvr2_venv(models_dir: &Path) -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     let use_cuda_index = false;
 
-    let mut install_ok = false;
+    // Install torch + torchvision first from the CUDA index alone (no PyPI override, so
+    // CPU wheels from PyPI never shadow CUDA wheels).
+    let mut torch_ok = false;
     if use_cuda_index {
         let cuda_out = quiet_command(&uv_bin)
             .args(["pip", "install", "--python"])
@@ -814,40 +911,55 @@ fn bootstrap_seedvr2_venv(models_dir: &Path) -> Result<()> {
             .args([
                 "--index-url",
                 "https://download.pytorch.org/whl/cu124",
-                "--extra-index-url",
-                "https://pypi.org/simple",
-                "--index-strategy",
-                "unsafe-best-match",
+                "torch",
+                "torchvision",
             ])
-            .args(base_pkgs)
             .env("UV_PYTHON_INSTALL_DIR", &python_install_dir)
             .output();
         if let Ok(out) = cuda_out {
             if out.status.success() {
-                install_ok = true;
+                torch_ok = true;
             }
         }
     }
 
-    if !install_ok {
+    if !torch_ok {
         let pip_out = quiet_command(&uv_bin)
             .args(["pip", "install", "--python"])
             .arg(&venv_python)
-            .args(base_pkgs)
+            .args(["torch", "torchvision"])
             .env("UV_PYTHON_INSTALL_DIR", &python_install_dir)
             .output()
-            .map_err(|e| UpscalerError::Download(format!("Failed to run uv pip install: {e}")))?;
-
+            .map_err(|e| UpscalerError::Download(format!("Failed to install torch: {e}")))?;
         if !pip_out.status.success() {
             let stderr = String::from_utf8_lossy(&pip_out.stderr);
             let stdout = String::from_utf8_lossy(&pip_out.stdout);
             return Err(UpscalerError::Download(format!(
-                "SeedVR2 dependency install failed (exit {:?}): {} {}",
+                "SeedVR2 torch install failed (exit {:?}): {} {}",
                 pip_out.status.code(),
                 stderr.trim(),
                 stdout.trim()
             )));
         }
+    }
+
+    let deps_out = quiet_command(&uv_bin)
+        .args(["pip", "install", "--python"])
+        .arg(&venv_python)
+        .args(runtime_pkgs)
+        .env("UV_PYTHON_INSTALL_DIR", &python_install_dir)
+        .output()
+        .map_err(|e| UpscalerError::Download(format!("Failed to run uv pip install: {e}")))?;
+
+    if !deps_out.status.success() {
+        let stderr = String::from_utf8_lossy(&deps_out.stderr);
+        let stdout = String::from_utf8_lossy(&deps_out.stdout);
+        return Err(UpscalerError::Download(format!(
+            "SeedVR2 dependency install failed (exit {:?}): {} {}",
+            deps_out.status.code(),
+            stderr.trim(),
+            stdout.trim()
+        )));
     }
 
     let marker = seedvr2_runtime_ready_marker(models_dir);
@@ -901,6 +1013,51 @@ fn extract_sd_cpp_archive(zip_path: &Path, bin_dir: &Path) -> Result<()> {
                 std::fs::set_permissions(&out_path, perms)?;
             }
         }
+    }
+
+    Ok(())
+}
+
+/// Extract the `ComfyUI-SeedVR2_VideoUpscaler` GitHub zip into `runtime_dir`, stripping the
+/// single top-level archive folder (`ComfyUI-SeedVR2_VideoUpscaler-main/`).
+fn extract_seedvr2_runtime_archive(zip_path: &Path, runtime_dir: &Path) -> Result<()> {
+    if runtime_dir.exists() {
+        let _ = std::fs::remove_dir_all(runtime_dir);
+    }
+    std::fs::create_dir_all(runtime_dir)?;
+    let file = File::open(zip_path).map_err(|e| {
+        UpscalerError::Download(format!(
+            "Failed to open SeedVR2 runtime archive '{}': {e}",
+            zip_path.display()
+        ))
+    })?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        UpscalerError::Download(format!("Invalid SeedVR2 runtime zip archive: {e}"))
+    })?;
+
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| UpscalerError::Download(format!("Failed to read zip entry {i}: {e}")))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            continue;
+        };
+        let mut comps = enclosed.components();
+        // Strip top-level directory (e.g. `ComfyUI-SeedVR2_VideoUpscaler-main`)
+        let _root = comps.next();
+        let rel: PathBuf = comps.collect();
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        let out_path = runtime_dir.join(&rel);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut out_file = File::create(&out_path)?;
+        std::io::copy(&mut entry, &mut out_file)?;
     }
 
     Ok(())
